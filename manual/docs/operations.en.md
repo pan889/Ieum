@@ -175,11 +175,28 @@ than a backup job, but forget it and your restore is only half a restore.
 
 ### Taking a backup
 
-```console
+**If you installed with compose,** the database and storage ports aren't published,
+so use the tools inside the containers. Run this in the install directory (if you
+changed the bucket name, replace `ieum-attachments`):
+
+```bash
+day=$(date +%F)
 # Postgres — custom format (-Fc). Supports parallel and selective restore.
-pg_dump -h $HOST -U $USER -d ieum -Fc -f ieum-$(date +%F).dump
+docker compose exec -T postgres pg_dump -U postgres -d ieum -Fc > ieum-$day.dump
 
 # Attachments — the whole bucket.
+docker compose run --rm --no-deps -T -v "$PWD/attachments-$day:/backup" \
+  --entrypoint /bin/sh minio-init -c \
+  'mc alias set s http://minio:9000 "$MC_USER" "$MC_PASSWORD" >/dev/null && mc mirror --overwrite s/ieum-attachments /backup'
+
+# Secrets — IEUM_SECRET_KEY is in here. Keep it **somewhere other** than the dump.
+cp -p .env env-$day
+```
+
+**If you run Postgres and S3 separately,** connect to them directly:
+
+```console
+pg_dump -h $HOST -U $USER -d ieum -Fc -f ieum-$(date +%F).dump
 aws s3 sync s3://ieum-attachments ./attachments-$(date +%F)/
 ```
 
@@ -187,6 +204,39 @@ aws s3 sync s3://ieum-attachments ./attachments-$(date +%F)/
 transaction). You don't need to stop the app.
 
 ### Restoring
+
+**Restore into a database with a new name first, check it, then swap it in.** If you
+restore straight over the running database and it fails, there's nothing to go back
+to. On a compose install:
+
+```bash
+day=2026-09-07
+# 1. Restore alongside. The app is still running on the old database.
+docker compose exec -T postgres createdb -U postgres ieum_restored
+docker compose exec -T postgres pg_restore -U postgres -d ieum_restored --no-owner < ieum-$day.dump
+
+# 2. Stop the app and swap the names. The old database stays as ieum_old.
+docker compose stop api worker web
+docker compose exec -T postgres psql -U postgres \
+  -c 'ALTER DATABASE ieum RENAME TO ieum_old' \
+  -c 'ALTER DATABASE ieum_restored RENAME TO ieum'
+
+# 3. Put the attachments back and start.
+docker compose run --rm --no-deps -T -v "$PWD/attachments-$day:/backup" \
+  --entrypoint /bin/sh minio-init -c \
+  'mc alias set s http://minio:9000 "$MC_USER" "$MC_PASSWORD" >/dev/null && mc mirror --overwrite /backup s/ieum-attachments'
+docker compose up -d
+```
+
+`IEUM_SECRET_KEY` in `.env` must be **the one from when the backup was taken.** On a
+new machine, put the backed-up `.env` in the install directory first, install the same
+version with `./install.sh`, then run the steps above. If you built from source, add
+`-f docker-compose.yml -f deploy/compose/prod.yml` after `docker compose`, and if the
+dump is from an earlier version, also run `alembic upgrade head` (the one-line
+installer's stack does that by itself on startup). Drop `ieum_old` once you've seen
+everything work.
+
+If you run Postgres and S3 separately:
 
 ```console
 createdb -h $HOST -U $USER ieum_restored
@@ -200,7 +250,8 @@ roles on the target are named differently, that alone makes the restore fail.
 ### A backup you've never restored is not a backup
 
 **Do a real restore at least once a quarter.** Restore into a scratch database
-and check three things.
+and check three things. On a compose install, use
+`docker compose exec -T postgres psql -U postgres` in place of `psql`.
 
 ```console
 # 1. Did all the rows come back?

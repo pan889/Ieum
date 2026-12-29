@@ -44,7 +44,10 @@ sh install.sh --url https://ieum.example.com
 https://ieum.example.com  →  127.0.0.1:8080
 ```
 
-`.env` 에서 `IEUM_HTTP_BIND=127.0.0.1` 로 두면 밖에서 8080 을 직접 못 엽니다.
+https 주소로 깔면 8080 은 이 기계에만 열립니다(`.env` 의
+`IEUM_HTTP_BIND=127.0.0.1`). 프록시가 **다른 기계나 컨테이너에** 있으면
+`--bind 0.0.0.0` 으로 깔고, 그 포트는 방화벽으로 프록시만 붙게 하세요 — 프록시를
+건너뛰고 들어온 사람은 IP 를 꾸며 로그인 제한을 피할 수 있습니다.
 `IEUM_PUBLIC_URL` 은 **사람이 치는 주소**(`https://…`)여야 합니다.
 
 !!! danger "IEUM_SECRET_KEY 를 잃으면 되돌릴 수 없습니다"
@@ -101,7 +104,8 @@ cd <설치한 자리> && ./install.sh --version 1.2.2
 건드리지 않습니다.
 
 스크립트는 `compose.yml` 과 자기 자신(`install.sh`)을 **그 판의 태그에서 받아**
-갈아 끼웁니다. 받지 못하면 `.env` 의 판도 그대로 두고 멈춥니다.
+갈아 끼웁니다. 그것이나 이미지를 받지 못하면 `.env` 의 판과 `compose.yml` 을 그대로
+두고 멈춥니다.
 
 !!! warning "1.2.1 까지의 `install.sh` 로 올렸다면"
     그 판들의 스크립트는 설치 자리에서 친 판올림에서 `compose.yml` 을 갈아
@@ -130,24 +134,33 @@ make secret          # 나온 값을 .env 의 IEUM_SECRET_KEY 에
 ```bash
 IEUM_BASE_URL=https://ieum.example.com          # 브라우저가 앱을 여는 주소
 IEUM_WEB_ORIGINS=https://ieum.example.com       # CORS. 여기 없는 오리진은 막힙니다
-IEUM_S3_PUBLIC_ENDPOINT_URL=https://files.example.com   # 브라우저가 첨부를 여는 주소
+IEUM_S3_PUBLIC_ENDPOINT_URL=https://ieum.example.com    # 브라우저가 첨부를 여는 주소
 IEUM_SMTP_HOST=smtp.example.com                 # 메일 서버. 안 보내려면 빈 값으로
 ```
 
-- `IEUM_SMTP_HOST` 는 **꼭 고칩니다.** `.env.example` 의 `localhost` 는 개발용
-  값이라 그대로 두면 컨테이너가 자기 자신에게 메일을 보내고, 초대·알림이 오류
-  없이 아무에게도 안 갑니다. 메일을 안 쓸 거라면 `IEUM_SMTP_HOST=` 로 비웁니다.
+- `IEUM_SMTP_HOST` 는 **꼭 적습니다.** 메일을 안 쓸 거라면 `IEUM_SMTP_HOST=` 로
+  비웁니다. 1.2.2 까지의 `.env.example` 을 베꼈다면 그 안의 개발용 메일 값
+  (`localhost`·1025·TLS 끔)과 `IEUM_TRUSTED_PROXY_HOPS=1` 을 지웁니다 — 남아 있으면
+  컨테이너가 자기 자신에게 메일을 보내고, 초대·알림이 오류 없이 아무에게도 안 갑니다.
   포트·TLS·계정은 `IEUM_SMTP_PORT`(기본 587)·`IEUM_SMTP_TLS`·`IEUM_SMTP_USER`·
   `IEUM_SMTP_PASSWORD`·`IEUM_MAIL_FROM` 입니다.
 - `IEUM_DB_PASSWORD`·`IEUM_S3_ACCESS_KEY`·`IEUM_S3_SECRET_KEY` 도 넣습니다. 운영
   오버라이드는 개발 기본값(`postgres`·`minioadmin`)을 물려받지 않습니다.
+  `.env.example` 의 `minioadmin` 을 그대로 두면 첨부가 503 으로 막힙니다.
+- `SEED_ADMIN_PASSWORD` 를 바꿉니다. 비었거나 `.env.example` 의 값 그대로면 시드가
+  관리자를 만들지 않습니다(로그에 이유가 남습니다).
+- 앞에 프록시 없이 80 을 바로 연다면 `IEUM_TRUSTED_PROXY_HOPS=1` 을 적습니다.
+  기본값 2 는 TLS 프록시가 하나 있다고 보고, 프록시가 없는데 2 면 접속자가 IP 를
+  꾸며 로그인 제한을 피합니다.
 
 - `IEUM_WEB_ORIGINS` 가 틀리면 브라우저가 API 를 부르는 족족 프리플라이트에서
   막혀 **앱이 통째로 안 뜹니다.** `localhost` 와 `127.0.0.1` 은 브라우저에게
   서로 다른 오리진이니, 둘 다 쓴다면 콤마로 둘 다 넣습니다.
 - `IEUM_S3_PUBLIC_ENDPOINT_URL` 이 틀리면 첨부 링크가 **아무도 못 여는
   주소로 계속 발급됩니다.** 서버는 컨테이너 이름으로 스토리지를 부르지만,
-  서명된 링크는 브라우저가 엽니다.
+  서명된 링크는 브라우저가 엽니다. web 의 nginx 가 버킷 경로를 스토리지로 넘기므로
+  **앱 주소와 같으면 됩니다.** 첨부만 다른 이름으로 내보내려면 그 이름도 web 의
+  80 으로 보냅니다.
 
 이 값들이 없으면 **기동을 거부합니다.** 조용히 기본값으로 뜨는 것보다 안 뜨는
 쪽이 낫기 때문입니다.
@@ -159,7 +172,8 @@ docker compose exec api python -m ieum.cli seed
 ```
 
 `seed` 는 멱등합니다 — 두 번 돌려도 같습니다. 관리자, 내장 역할 여덟 개,
-기본 워크플로우, 이슈 종류를 만듭니다. `SEED_MFA_ADMIN_*` 세 줄은 **비워
+기본 워크플로우, 이슈 종류를 만듭니다. 관리자 역할은 계정을 처음 만들 때와 전역
+관리자가 아무도 없을 때만 줍니다 — 거둔 권한을 다음 시드가 되돌리지 않습니다. `SEED_MFA_ADMIN_*` 세 줄은 **비워
 둡니다** — 그건 자동 테스트용 2FA 관리자이고 비밀번호와 TOTP 시크릿이 저장소에
 적혀 있습니다. 남겨 두어도 운영 오버라이드는 그 값을 컨테이너로 넘기지 않고,
 운영(`IEUM_ENV=production`)의 시드는 그 계정을 만들지 않습니다.

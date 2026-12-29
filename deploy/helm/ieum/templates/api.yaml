@@ -20,6 +20,11 @@ spec:
         # 설정이 바뀌면 파드를 다시 굴린다. 안 하면 ConfigMap 만 바뀌고
         # 파드는 옛 값을 들고 계속 돈다 — 그게 조용한 고장이다.
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if not .Values.secrets.existingSecret }}
+        # 비밀도 같다 — 환경변수로 들어가므로 파드가 새로 떠야 읽는다. 차트 밖의
+        # Secret(`existingSecret`)은 내용을 못 보므로 사람이 다시 굴린다(README).
+        checksum/secret: {{ include "ieum.secretData" . | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

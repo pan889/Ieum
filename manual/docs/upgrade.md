@@ -23,9 +23,20 @@ docker compose exec api python -m ieum.cli seed      # 멱등합니다
 
 ## 마이그레이션을 먼저 보고 싶다면
 
+지금 판에서 새 판까지의 SQL 만 뽑습니다. 새 이미지로, DB 에 적용하기 전에 칩니다.
+
 ```bash
-docker compose exec api alembic upgrade head --sql > migration.sql
+# 한 줄 설치본 — 올리기 전에 설치 자리에서
+IEUM_VERSION=<올릴 판> docker compose run --rm --no-deps -T migrate sh -c \
+  'alembic upgrade "$(alembic current 2>/dev/null | cut -d" " -f1):head" --sql' > migration.sql
+
+# 소스에서 빌드했다면 — `up -d` 다음, `alembic upgrade head` 전에
+docker compose exec -T api sh -c \
+  'alembic upgrade "$(alembic current 2>/dev/null | cut -d" " -f1):head" --sql' > migration.sql
 ```
+
+시작점을 빼고 `upgrade head --sql` 만 치면 **빈 DB 부터** 시작해, 이미 있는 표를 전부
+다시 만드는 SQL 이 나옵니다.
 
 큰 표에 인덱스를 더하는 판이라면 이 파일에서 미리 보입니다.
 

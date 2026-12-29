@@ -50,8 +50,9 @@ wins.**
 If you don't set the first admin's password, the seed logs a single "no
 password" line and moves on — an installation that doesn't have SSO yet is left
 with no account to sign in with. Once you've signed in and changed the
-password, you can remove the value (the seed never touches users who already
-exist).
+password, you can remove the value (the seed never touches the password of a user
+who already exists, and it grants the admin role only when it creates the account
+or when there is no global admin at all).
 
 ## What this chart doesn't create
 
@@ -90,6 +91,17 @@ kubectl create secret generic ieum-secrets \
 The first three are required. The pods start without the two storage keys and
 `SEED_ADMIN_PASSWORD` (they're `optional`) — that covers S3 attached through an
 IAM role, and installations that already have an admin.
+
+**If you change what's in this Secret, restart the pods yourself.** A pod reads its
+environment variables once, when it starts, and the chart can't tell that a Secret
+outside it has changed:
+
+```sh
+kubectl rollout restart deployment/<release>-ieum-api deployment/<release>-ieum-worker
+```
+
+For secrets passed as values, and for `config`, `helm upgrade` restarts the pods
+for you.
 
 Passing secrets as values, as with `secrets.secretKey`, is also supported, but
 it's meant for development. Secrets passed as values stay in the release

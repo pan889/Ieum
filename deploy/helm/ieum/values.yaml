@@ -64,7 +64,8 @@ seed:
   # 첫 관리자의 메일. 비우면 시드의 기본값(`admin@example.com`)이다.
   # 비밀번호는 `secrets.seedAdminPassword`(또는 `existingSecret` 의
   # `SEED_ADMIN_PASSWORD` 키)로 준다 — **안 주면 관리자가 안 만들어진다.**
-  # 같은 메일의 사용자가 이미 있으면 시드는 그 사람을 건드리지 않는다.
+  # 같은 메일의 사용자가 이미 있으면 비밀번호를 건드리지 않는다. 관리자 역할은
+  # 계정을 만들 때와, 전역 관리자가 아무도 없을 때만 준다.
   adminEmail: ""
 
 config:
@@ -122,6 +123,8 @@ search:
 # 아래 값에 직접 적으면 `values.yaml` 이 비밀 창고가 되고, 그 파일은 대개
 # git 에 들어간다. 그래서 기본은 비어 있고, 비어 있으면 차트가 뜨지 않는다.
 secrets:
+  # 차트는 이 Secret 의 **내용이 바뀐 것을 모른다.** 바꾼 뒤에는
+  # `kubectl rollout restart` 로 api·worker 를 다시 굴린다(README).
   existingSecret: ""
   # `existingSecret` 이 비었을 때만 쓴다. 개발·시험용이다.
   secretKey: ""

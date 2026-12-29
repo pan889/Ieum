@@ -83,6 +83,19 @@ false`)는 이미 있는 것이라 그대로 쓴다.
 {{- end -}}
 
 {{/*
+환경변수로 나갈 값 하나. **Helm 은 values 의 숫자를 전부 float64 로 읽는다** —
+`toString` 은 백만 이상을 `1.2096e+06` 으로 찍고, 앱은 그것을 정수로 못 읽어
+기동하지 못한다. 소수가 없으면 정수로 찍는다.
+*/}}
+{{- define "ieum.envValue" -}}
+{{- if and (kindIs "float64" .) (eq . (floor .)) -}}
+{{- printf "%.0f" . -}}
+{{- else -}}
+{{- toString . -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 ConfigMap 의 `data`. **본 ConfigMap 과 마이그레이션 훅의 사본이 같은 것을 편다**
 — 두 벌을 손으로 적으면 한쪽만 고쳐지는 날이 온다.
 
@@ -112,7 +125,7 @@ ConfigMap 의 `data`. **본 ConfigMap 과 마이그레이션 훅의 사본이 �
 {{- end -}}
 {{- $data = merge $data .Values.config.extra -}}
 {{- range $key, $value := $data }}
-{{ $key }}: {{ $value | toString | quote }}
+{{ $key }}: {{ include "ieum.envValue" $value | quote }}
 {{- end -}}
 {{- end -}}
 
@@ -142,7 +155,7 @@ ConfigMap 의 `data`. **본 ConfigMap 과 마이그레이션 훅의 사본이 �
 {{- end -}}
 {{- $data = merge $data .Values.secrets.extra -}}
 {{- range $key, $value := $data }}
-{{ $key }}: {{ $value | toString | quote }}
+{{ $key }}: {{ include "ieum.envValue" $value | quote }}
 {{- end -}}
 {{- end -}}
 

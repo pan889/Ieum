@@ -10,8 +10,8 @@ on:
   # 확인했다). 그러면 "태그를 밀어야만 릴리스가 나간다" 는 설계가 판을
   # 내는 일마다 **사람 하나를 반드시 거치게** 만든다.
   #
-  # 손으로 돌릴 때는 태그를 여기서 만든다 — `action-gh-release` 가 없는
-  # 태그를 지금 커밋에 붙여 준다. 그래서 **어느 ref 에서 돌리는지가 곧
+  # 손으로 돌릴 때는 태그를 여기서 만든다 — guard 의 마지막 단계가 지금
+  # 커밋에 붙인다(이미지를 밀기 전이다). 그래서 **어느 ref 에서 돌리는지가 곧
   # 릴리스가 가리킬 커밋**이다. 아래 guard 가 그 나무의 `pyproject.toml`
   # 과 판이 맞는지 보므로, 엉뚱한 브랜치에서 돌리면 거기서 멈춘다.
   workflow_dispatch:
@@ -83,6 +83,7 @@ jobs:
           echo "tag=v$tag" >> "$GITHUB_OUTPUT"
 
       - name: 이 판이 이미 나가지 않았는가
+        id: existing
         # **같은 판의 이미지를 다른 바이트로 덮어쓰지 않는다.** 이미지는
         # `latest` 없이 판 이름으로만 붙고(아래), 설치본은 그 이름을 믿고
         # 당긴다. 그런데 이 워크플로는 손으로도 돌릴 수 있어서, 이미 낸 판을
@@ -99,7 +100,8 @@ jobs:
         #
         # 태그는 있는데 릴리스가 없는 상태 — 앞서 돌다 이미지 단계에서 실패한
         # 것 — 는 **같은 커밋에서만** 다시 돌 수 있다. 그때 다시 미는 이미지는
-        # 같은 소스에서 나온다.
+        # 같은 소스에서 나온다. 이것이 서려면 손으로 돌린 것도 **이미지를 밀기
+        # 전에** 태그가 있어야 한다 — 그래서 이 잡의 마지막 단계가 붙인다.
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.check.outputs.tag }}
@@ -111,7 +113,7 @@ jobs:
           tagged=$(printf '%s\n' "$refs" | awk '$2 ~ /\^\{\}$/ {print $1}')
           [ -n "$tagged" ] || tagged=$(printf '%s\n' "$refs" | awk 'NF {print $1; exit}')
           if [ -n "$tagged" ] && [ "$tagged" != "$head" ]; then
-            echo "::error::${RELEASE_TAG} 태그가 다른 커밋(${tagged})을 가리킨다. 지금 커밋은 ${head} 다 — 같은 판 이름으로 다른 코드를 낼 수 없다."
+            echo "::error::${RELEASE_TAG} 태그가 다른 커밋(${tagged})을 가리킨다. 지금 커밋은 ${head} 다 — 같은 판 이름으로 다른 코드를 낼 수 없다. 판을 올려서 낸다. 이미지가 하나도 안 나간 판이면 그 태그를 지우고 다시 돌려도 된다."
             exit 1
           fi
           # "없음" 과 "물어보다 실패" 를 가른다. 실패를 없음으로 읽으면 이 문이
@@ -124,6 +126,7 @@ jobs:
             *"HTTP 404"*) echo "${RELEASE_TAG}: 릴리스 없음, 태그 ${tagged:-없음} — 낸다" ;;
             *) echo "::error::릴리스가 있는지 못 물어봤다: $out"; exit 1 ;;
           esac
+          echo "tagged=$tagged" >> "$GITHUB_OUTPUT"
 
       - name: CHANGELOG 에 이 판의 절이 있는가
         # **이미지를 밀기 전에 본다.** 이 검사가 `notes` 에만 있던 동안은,
@@ -147,6 +150,24 @@ jobs:
           pip install --quiet pytest
           python -m pytest apps/api/tests/test_version_agrees.py \
             --no-header -p no:cacheprovider --noconftest -k "not running_app"
+
+      - name: 태그를 이 커밋에 붙인다
+        # **이미지를 밀기 전, 검사가 다 끝난 뒤다.** 태그를 맨 끝(`notes`)에서만
+        # 만들던 동안은, 손으로 돌리다 이미지 단계에서 실패하면 이미지 일부만
+        # 나가고 태그는 없었다 — 그 뒤에 다른 커밋에서 같은 판을 돌리면 위의
+        # 검사가 볼 것이 없어 그대로 지나가고, 이미 나간 이미지를 덮어썼다.
+        #
+        # 두 번 눌러 둘이 같이 돌면 늦은 쪽은 여기서 멈춘다(이미 있는 ref 는
+        # 422 다). `GITHUB_TOKEN` 으로 만든 태그는 이 워크플로를 다시 깨우지
+        # 않는다.
+        if: steps.existing.outputs.tagged == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f "ref=refs/tags/${RELEASE_TAG}" -f "sha=$(git rev-parse HEAD)" --jq .ref
 
   images:
     name: 이미지 (ghcr)
@@ -229,11 +250,9 @@ jobs:
           # 되고 태그는 아예 안 붙는다.
           tag_name: ${{ needs.guard.outputs.tag }}
           name: ${{ needs.guard.outputs.tag }}
-          # **태그를 이미지를 만든 커밋에 붙인다.** 안 적으면 GitHub 는 없는
-          # 태그를 *기본 브랜치의 끝*에 만든다 — 손으로 돌린 동안 main 이 한
-          # 칸 나아갔거나 다른 브랜치에서 돌렸으면, 태그와 이미지가 서로 다른
-          # 소스를 가리킨다. 태그가 이미 있으면 이 값은 쓰이지 않는다(guard 가
-          # 그 태그가 이 커밋인지 이미 봤다).
+          # 태그는 guard 가 이미 붙였다. 도는 동안 누가 그것을 지웠을 때만 이
+          # 값이 쓰인다 — 안 적으면 GitHub 는 *기본 브랜치의 끝*에 새로 만들어,
+          # 태그와 이미지가 서로 다른 소스를 가리킨다.
           target_commitish: ${{ github.sha }}
           # `v1.0.0-rc1` 처럼 하이픈이 붙은 것은 사전 공개로 둔다.
           prerelease: ${{ contains(needs.guard.outputs.tag, '-') }}

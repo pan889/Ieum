@@ -45,8 +45,11 @@ So when you put TLS in front, there's only one place to attach it.
 https://ieum.example.com  →  127.0.0.1:8080
 ```
 
-Set `IEUM_HTTP_BIND=127.0.0.1` in `.env`, and port 8080 can't be reached directly
-from outside. `IEUM_PUBLIC_URL` must be **the address people type** (`https://…`).
+If you install with an https URL, port 8080 is opened on this machine only
+(`IEUM_HTTP_BIND=127.0.0.1` in `.env`). If your proxy runs **on another machine or
+in a container**, install with `--bind 0.0.0.0` and use a firewall so that only the
+proxy can reach that port — anyone who gets around the proxy can fake their IP and
+avoid the login limit. `IEUM_PUBLIC_URL` must be **the address people type** (`https://…`).
 
 !!! danger "Lose IEUM_SECRET_KEY and there's no way back"
     **The keys that decrypt stored secrets are derived from this key** — 2FA
@@ -106,8 +109,8 @@ installer bundle. If you need to change something, put a `compose.override.yml`
 next to it. Compose layers it on top, and the script never touches that file.
 
 The script **downloads `compose.yml` and itself (`install.sh`) from that
-version's tag** and swaps them in. If it can't download them, it stops and leaves
-the version in `.env` unchanged too.
+version's tag** and swaps them in. If it can't download them, or can't pull the
+images, it stops and leaves the version in `.env` and `compose.yml` unchanged.
 
 !!! warning "If you upgraded with `install.sh` from 1.2.1 or earlier"
     Scripts from those versions did not replace `compose.yml` when you ran an
@@ -139,25 +142,35 @@ make secret          # put the output into IEUM_SECRET_KEY in .env
 ```bash
 IEUM_BASE_URL=https://ieum.example.com          # the URL browsers open the app at
 IEUM_WEB_ORIGINS=https://ieum.example.com       # CORS. Origins not listed here are blocked
-IEUM_S3_PUBLIC_ENDPOINT_URL=https://files.example.com   # the URL browsers open attachments at
+IEUM_S3_PUBLIC_ENDPOINT_URL=https://ieum.example.com    # the URL browsers open attachments at
 IEUM_SMTP_HOST=smtp.example.com                 # mail server. Leave empty to send no mail
 ```
 
-- **You must change** `IEUM_SMTP_HOST`. The `localhost` in `.env.example` is a
-  development value; leave it as is and the container sends mail to itself, so
-  invites and notifications reach nobody, with no error. If you won't use mail,
-  clear it with `IEUM_SMTP_HOST=`. Port, TLS and credentials are
+- **You must set** `IEUM_SMTP_HOST`. If you won't use mail, write
+  `IEUM_SMTP_HOST=`. If you copied the `.env.example` of 1.2.2 or earlier, remove
+  the development mail values in it (`localhost`, 1025, TLS off) and
+  `IEUM_TRUSTED_PROXY_HOPS=1`; leave them in and the container sends mail to itself,
+  so invites and notifications reach nobody, with no error. Port, TLS and credentials are
   `IEUM_SMTP_PORT` (default 587), `IEUM_SMTP_TLS`, `IEUM_SMTP_USER`,
   `IEUM_SMTP_PASSWORD` and `IEUM_MAIL_FROM`.
 - Also set `IEUM_DB_PASSWORD`, `IEUM_S3_ACCESS_KEY` and `IEUM_S3_SECRET_KEY`. The
   production override does not inherit the development defaults (`postgres`, `minioadmin`).
+  If you leave the `minioadmin` from `.env.example` in place, attachments are
+  blocked with a 503.
+- Change `SEED_ADMIN_PASSWORD`. If it's empty, or still the value from
+  `.env.example`, the seed creates no admin (the log says why).
+- If you serve port 80 directly with no proxy in front, set
+  `IEUM_TRUSTED_PROXY_HOPS=1`. The default, 2, assumes one TLS proxy; if it's 2
+  with no proxy, clients can fake their IP and avoid the login limit.
 
 - If `IEUM_WEB_ORIGINS` is wrong, every API call the browser makes is blocked at
   the preflight and **the app doesn't load at all.** To a browser, `localhost` and
   `127.0.0.1` are different origins, so if you use both, list both, separated by a comma.
 - If `IEUM_S3_PUBLIC_ENDPOINT_URL` is wrong, attachment links **keep being issued
   for an address nobody can open.** The server reaches storage by container name,
-  but signed links are opened by the browser.
+  but signed links are opened by the browser. The nginx in `web` passes the bucket
+  path through to storage, so **it can be the same as the app URL.** To serve
+  attachments from another name, point that name at port 80 of `web` too.
 
 Without these values, **the app refuses to start.** Not starting at all is better
 than quietly starting with defaults.
@@ -169,7 +182,9 @@ docker compose exec api python -m ieum.cli seed
 ```
 
 `seed` is idempotent — running it twice gives the same result. It creates the
-admin, the eight built-in roles, the default workflow and the issue types.
+admin, the eight built-in roles, the default workflow and the issue types. It
+grants the admin role only when it first creates the account or when there is no
+global admin at all, so the next seed doesn't bring back a role you revoked.
 **Leave the three `SEED_MFA_ADMIN_*` lines empty** — that's a 2FA admin for
 automated tests, and its password and TOTP secret are written in the repository.
 Even if you leave them in, the production override doesn't pass those values into

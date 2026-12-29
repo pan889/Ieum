@@ -10,14 +10,18 @@ sh install.sh --url https://ieum.example.com
 ```
 
 > Rather than piping a script someone handed you straight into a shell, we
-> recommend **opening it and reading it once**. It's a little over 400 lines, and
+> recommend **opening it and reading it once**. It's about 600 lines, and
 > everything it does is written down. If you've already cloned the repository,
-> you can run `deploy/install/install.sh` as is — it picks up the `compose.yml`
-> next to it on its own.
+> you can run `deploy/install/install.sh` as is — when it installs its own
+> version, it picks up the `compose.yml` next to it.
 
 It asks for **just one thing: the URL**. Everything else (the secret key, the
 database password, the storage keys) is generated on the spot and written to
 `.env`.
+
+If it stops partway (say, an image couldn't be pulled), fix the cause and **run
+the same command again.** It picks up where it left off and prints the admin
+account at the end. Secrets aren't regenerated.
 
 ## What it runs
 
@@ -42,17 +46,31 @@ and the Host header, so if even one character changes, storage answers with 403.
 https://ieum.example.com  →  127.0.0.1:8080
 ```
 
-Set `IEUM_HTTP_BIND=127.0.0.1` in `.env`, and port 8080 can no longer be reached
-directly from outside. `IEUM_PUBLIC_URL` must be **the address people actually
+If you install with an https URL, port 8080 is opened **on this machine only**
+(`IEUM_HTTP_BIND=127.0.0.1` in `.env`). If it were open to the outside, people
+could go around the proxy and fake their client IP. **If your proxy runs on
+another machine or in a container,** install with `--bind 0.0.0.0` (or, if it's
+already installed, edit `.env` and run `docker compose up -d`), and use a firewall
+so that only the proxy can reach that port. An upgrade never changes this value;
+it only warns you if the port is open.
+
+`IEUM_PUBLIC_URL` must be **the address people actually
 type** (`https://…`) — this value goes as is into cookies, attachment links, and
 links in emails.
 
 `IEUM_TRUSTED_PROXY_HOPS` is the number of proxies trusted when reading the
-client's IP address. The default is **2**: the nginx in this install bundle plus
-one TLS proxy in front of it (if you install with an https URL, `.env` gets 2 as
-well). If you serve it directly over plain http with no proxy, change it to 1. If
-it's 1 while you're behind a proxy, every client appears to come from the
-proxy's single address, and the login-failure limit locks everyone out at once.
+client's IP address. The nginx in this bundle is one, and a proxy in front is
+another: **1 with no proxy, 2 with one.** The installer works it out from the URL
+and writes it to `.env`. It writes 2 for https, and for http when the port in the
+URL differs from the port it opens (`http://ieum.corp` → 8080); otherwise it
+writes 1. If your setup is different, change it in `.env`. **A wrong value breaks
+the login limit.** Too high, and clients can fake their IP to get around it. Too
+low, and everyone appears to come from the proxy's single address, so a few
+failures lock everyone out.
+
+A `.env` created by 1.2.1 or earlier doesn't have this line. When you upgrade, the
+installer adds it and tells you what it wrote. Without the line, `docker compose`
+stops before starting anything; run `./install.sh` once more to fix that.
 
 ## Upgrading
 
@@ -69,9 +87,9 @@ layers it on top, and the installer never touches that file.
 When you run it from the install directory, it **downloads `compose.yml` and
 `install.sh` from that version's tag** and swaps them in
 (`raw.githubusercontent.com/…/v<version>/deploy/install/`), so the machine needs
-to be able to reach that address. If the download fails, it stops without
-changing the version in `.env` either — it never leaves you halfway, with a new
-version number and an old `compose.yml`.
+to be able to reach that address. If that download or an image pull fails, it
+stops and leaves both the version in `.env` and `compose.yml` as they were — it
+never leaves you halfway, with only one of them new.
 
 > Up to 1.2.1, `install.sh` did not replace `compose.yml` when you upgraded from
 > the install directory (it printed "이미 이 자리에 있다" — "already in place").
@@ -92,6 +110,9 @@ version number and an old `compose.yml`.
 | `.env` | **`IEUM_SECRET_KEY` lives here.** Lose it and MFA and webhook secrets can't be recovered |
 | `ieum_pgdata` volume | All of your data |
 | `ieum_miniodata` volume | Attachments |
+
+The commands for backing up and restoring are in the
+[backup section of the manual](https://pan889.github.io/Ieum/en/operations/#4-backups).
 
 `docker compose down` doesn't delete volumes. `down -v` **does.**
 

@@ -320,6 +320,37 @@ async def _seed_builtin_roles(session: AsyncSession) -> dict[str, Role]:
     return result
 
 
+#: 저장소에 적혀 있는 개발용 비밀번호. 운영에서는 이것으로 관리자를 만들지 않는다.
+KNOWN_ADMIN_PASSWORDS = frozenset({"change-me-please-12", "seed-admin-password-1234"})
+
+
+async def _has_global_admin(session: AsyncSession, admin_role: Role) -> bool:
+    """들어올 수 있는 전역 관리자가 있는가.
+
+    정지된 사람은 안 센다 — 그 사람뿐이면 아무도 못 들어온다. 그룹은 지금
+    구성원이 비어 있어도 센다. IdP 가 다음 로그인·동기화 때 채우는 그룹이라,
+    비었다고 보면 거둔 권한을 시드가 되돌려 준다.
+    """
+    from sqlalchemy import or_, select
+
+    from ieum.modules.org.models import RoleAssignment
+
+    stmt = (
+        select(RoleAssignment.id)
+        .outerjoin(
+            User,
+            (RoleAssignment.principal_kind == "user") & (RoleAssignment.principal_id == User.id),
+        )
+        .where(
+            RoleAssignment.role_id == admin_role.id,
+            RoleAssignment.scope_kind == ScopeKind.GLOBAL.value,
+            or_(RoleAssignment.principal_kind == "group", User.status == "active"),
+        )
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none() is not None
+
+
 async def seed(session: AsyncSession, settings: Settings) -> None:
     workspace = await WorkspaceService(session).ensure(name="Ieum")
     log.info("seed.workspace", id=str(workspace.id))
@@ -329,14 +360,24 @@ async def seed(session: AsyncSession, settings: Settings) -> None:
 
     created_roles = await _seed_builtin_roles(session)
 
-    email = normalize_email(os.getenv("SEED_ADMIN_EMAIL", "admin@example.com"))
+    # compose 는 안 적은 변수를 **빈 문자열**로 넘긴다. 그것도 "안 정했다" 다 —
+    # 그대로 쓰면 메일이 빈 관리자가 생긴다.
+    email = normalize_email(os.getenv("SEED_ADMIN_EMAIL") or "admin@example.com")
     password = os.getenv("SEED_ADMIN_PASSWORD")
 
     users = UserRepository(session)
     admin = await users.get_by_email(email)
+    created = admin is None
     if admin is None:
         if not password:
             log.warning("seed.admin_skipped", reason="SEED_ADMIN_PASSWORD 가 없다")
+            return
+        if settings.is_production and password in KNOWN_ADMIN_PASSWORDS:
+            log.warning(
+                "seed.admin_skipped",
+                reason="SEED_ADMIN_PASSWORD 가 .env.example 의 값 그대로다. 누구나 아는"
+                " 비밀번호라 운영에서는 관리자를 만들지 않는다. 바꾸고 다시 시드한다",
+            )
             return
         hasher = PasswordHashingService(
             memory_cost=settings.argon2_memory_cost,
@@ -356,16 +397,10 @@ async def seed(session: AsyncSession, settings: Settings) -> None:
 
     admin_role = created_roles["Administrator"]
 
-    from sqlalchemy import select
-
-    from ieum.modules.org.models import RoleAssignment
-
-    stmt = select(RoleAssignment).where(
-        RoleAssignment.role_id == admin_role.id,
-        RoleAssignment.principal_id == admin.id,
-        RoleAssignment.scope_kind == ScopeKind.GLOBAL.value,
-    )
-    if (await session.execute(stmt)).scalar_one_or_none() is None:
+    # **계정을 새로 만들 때, 또는 관리자가 아무도 없을 때만** 준다. 시드는 판을
+    # 올리거나 컨테이너를 다시 만들 때마다 돈다 — 없을 때마다 주면 사람이 거둔
+    # 권한이 재시작 한 번에 돌아온다.
+    if created or not await _has_global_admin(session, admin_role):
         RoleRepository(session).assign(
             role_id=admin_role.id,
             scope=Scope.global_(),
