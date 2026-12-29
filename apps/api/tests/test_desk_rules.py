@@ -171,11 +171,12 @@ class TestRunningARule:
         self, session: AsyncSession, permissions: PermissionService
     ) -> None:
         project, issue = await _ticket(session, priority=2)
-        await _rule(session, project, actions=[{"kind": "set_priority", "priority": 5}])
+        # 1 이 가장 높다.
+        await _rule(session, project, actions=[{"kind": "set_priority", "priority": 1}])
 
         assert await _run(session, _envelope(issue)) == 1
         await session.refresh(issue)
-        assert issue.priority == 5
+        assert issue.priority == 1
 
     async def test_it_assigns(self, session: AsyncSession, permissions: PermissionService) -> None:
         project, issue = await _ticket(session)
@@ -245,20 +246,20 @@ class TestRunningARule:
     async def test_actions_run_in_order(
         self, session: AsyncSession, permissions: PermissionService
     ) -> None:
-        project, issue = await _ticket(session, priority=1)
+        project, issue = await _ticket(session, priority=5)
         agent = await _agent(session)
         await _rule(
             session,
             project,
             actions=[
-                {"kind": "set_priority", "priority": 4},
+                {"kind": "set_priority", "priority": 2},
                 {"kind": "assign", "user_id": str(agent.id)},
             ],
         )
 
         await _run(session, _envelope(issue))
         await session.refresh(issue)
-        assert issue.priority == 4
+        assert issue.priority == 2
         assert issue.assignee_id == agent.id
 
     async def test_a_missing_canned_response_does_not_stop_the_worker(
@@ -271,14 +272,14 @@ class TestRunningARule:
             project,
             actions=[
                 {"kind": "reply_with_canned", "canned_response_id": str(new_id())},
-                {"kind": "set_priority", "priority": 5},
+                {"kind": "set_priority", "priority": 1},
             ],
         )
 
         assert await _run(session, _envelope(issue)) == 1
         await session.refresh(issue)
         # 뒤의 조치는 그대로 돌았다.
-        assert issue.priority == 5
+        assert issue.priority == 1
 
 
 class TestNotRunning:

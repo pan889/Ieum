@@ -72,6 +72,9 @@ def parse(source: str) -> Query:
             offset=MAX_QUERY_LENGTH,
             length=1,
         )
+    if "\x00" in source:
+        # Postgres 의 텍스트에는 NUL 이 못 들어간다. 여기서 안 막으면 500 이다.
+        raise errors.syntax_error("쓸 수 없는 글자가 있다", offset=source.index("\x00"))
     text = source.strip()
     if not text:
         return Query(where=None, order_by=[], source=source)
@@ -336,16 +339,24 @@ def _value(node: Any) -> Literal | ListValue | FunctionCall:
                 token = node.children[0]
                 return Literal(str(token), _span(token))
             case "list":
-                return ListValue(
-                    [cast(Literal | FunctionCall, _value(c)) for c in node.children],
-                    _span(node),
-                )
+                return ListValue([_list_item(c) for c in node.children], _span(node))
             case "function":
                 return _function(node)
     # 문법상 FIELD_NAME 이 값 자리에 오면 따옴표 없는 문자열로 읽는다.
     if isinstance(node, Token):
         return Literal(str(node), _span(node))
     raise errors.syntax_error("값을 해석할 수 없다", offset=0)  # pragma: no cover
+
+
+def _list_item(node: Any) -> Literal | FunctionCall:
+    """목록의 항목. 문법은 목록 안의 목록을 받지만 **뜻이 없다.**"""
+    item = _value(node)
+    if isinstance(item, ListValue):
+        span = item.span or Span(0, 1)
+        raise errors.syntax_error(
+            "목록 안에 목록을 넣을 수 없다", offset=span.offset, length=span.length
+        )
+    return item
 
 
 def _function(node: Tree[Token]) -> FunctionCall:

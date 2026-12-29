@@ -63,7 +63,12 @@ async def recompute_from(session: AsyncSession, parent_id: UUID | None) -> list[
     부모를 바꾼 자리가 쓴다. `recompute_ancestors` 는 이슈의 **지금** 부모
     쪽만 오르므로, 떠나온 옛 부모는 나간 자식의 진행률을 계속 품고 있게 된다.
     그 옛 부모를 여기에 넘긴다.
+
+    **부르기 전에 `IssueRepository.lock_tree` 를 잡아야 한다.** 형제 둘이 함께
+    끝나면 각자 상대의 옛 값을 보고 계산해, 부모가 절반에 영영 멈춘다. 잠금을
+    기다리는 동안 바뀐 것을 보려고 이미 읽은 행도 다시 읽는다.
     """
+    await session.flush()
     changed: list[UUID] = []
     seen: set[UUID] = set()
     depth = 0
@@ -74,7 +79,7 @@ async def recompute_from(session: AsyncSession, parent_id: UUID | None) -> list[
         seen.add(parent_id)
         depth += 1
 
-        parent = await session.get(Issue, parent_id)
+        parent = await session.get(Issue, parent_id, populate_existing=True)
         if parent is None:
             break
 
@@ -84,6 +89,7 @@ async def recompute_from(session: AsyncSession, parent_id: UUID | None) -> list[
                     select(Issue)
                     .where(Issue.parent_id == parent.id)
                     .where(Issue.archived_at.is_(None))
+                    .execution_options(populate_existing=True)
                 )
             ).scalars()
         )
@@ -92,10 +98,10 @@ async def recompute_from(session: AsyncSession, parent_id: UUID | None) -> list[
             if parent.progress != value:
                 parent.progress = value
                 changed.append(parent.id)
+                # 한 단 위가 이 값을 다시 읽는다.
+                await session.flush()
         parent_id = parent.parent_id
 
-    if changed:
-        await session.flush()
     return changed
 
 

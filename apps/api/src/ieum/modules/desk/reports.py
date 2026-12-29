@@ -135,12 +135,14 @@ class DeskReportService:
             project_id=project_id,
             starts_at=starts_at,
             ends_at=ends_at,
+            principal_ids=actor.principal_ids,
             extra_where=self._tickets_only(),
         )
         in_window = issues.window_issue_ids(
             project_id=project_id,
             starts_at=starts_at,
             ends_at=ends_at,
+            principal_ids=actor.principal_ids,
             extra_where=self._tickets_only(),
         )
 

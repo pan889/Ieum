@@ -21,6 +21,7 @@ from ieum.modules.identity.models import User
 from ieum.modules.issues import permissions as perms
 from ieum.modules.issues.bulk import MAX_BATCH, BulkService
 from ieum.modules.issues.export import stream_csv, validate_export_query
+from ieum.modules.issues.iql.errors import IQLError
 from ieum.modules.issues.models import (
     Issue,
     IssueType,
@@ -368,10 +369,12 @@ class TestCsvExport:
         rows = await self._collect(session, permissions, actor, f'project = "{project.key}"')
         assert rows[1][1] == 'comma, "quote" and\nnewline'
 
-    async def test_refuses_an_empty_query(self) -> None:
+    async def test_refuses_an_empty_query(
+        self, session: AsyncSession, permissions: PermissionService, user: User
+    ) -> None:
         """빈 질의는 "볼 수 있는 이슈 전부" 라 설치 전체를 한 파일로 뽑는다."""
         with pytest.raises(ValidationError, match="범위를 좁혀야"):
-            validate_export_query("   ")
+            await validate_export_query(session, permissions, actor_for(user), "   ")
 
     async def test_respects_the_acl(
         self,
@@ -392,3 +395,49 @@ class TestCsvExport:
         outsider = actor_for(user)  # 아무 권한 없음
         rows = await self._collect(session, permissions, outsider, f'project = "{project.key}"')
         assert len(rows) == 1  # 헤더만
+
+
+class TestCsvIsNotAProgram:
+    async def test_text_that_looks_like_a_formula_is_quoted(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        user: User,
+        project: Project,
+        issue_type: IssueType,
+    ) -> None:
+        """제목은 바깥 사람이 정하기도 한다. 엑셀에서 돌면 안 된다."""
+        actor = await full_access(session, user, project)
+        for summary in ("=1+1", "+cmd", "-2", "@SUM(A1)", "평범한 제목", "a=b"):
+            await IssueService(session, permissions).create(
+                actor,
+                NewIssue(
+                    project_id=project.id, type_id=issue_type.id, summary=summary, labels=["+x"]
+                ),
+            )
+        await session.flush()
+        chunks = [
+            chunk
+            async for chunk in stream_csv(
+                session, permissions, actor, f"project = {project.key} ORDER BY key"
+            )
+        ]
+        rows = list(csv.DictReader(io.StringIO(b"".join(chunks).decode("utf-8-sig"))))
+        assert {r["summary"] for r in rows} == {
+            "'=1+1",
+            "'+cmd",
+            "'-2",
+            "'@SUM(A1)",
+            "평범한 제목",
+            "a=b",
+        }
+        assert {r["labels"] for r in rows} == {"'+x"}
+        # 숫자 칸은 숫자 그대로다.
+        assert {r["priority"] for r in rows} == {"3"}
+
+    async def test_a_broken_query_is_refused_before_the_file_starts(
+        self, session: AsyncSession, permissions: PermissionService, user: User
+    ) -> None:
+        """200 이 나간 뒤에 터지면 사용자는 오류 대신 잘린 파일을 받는다."""
+        with pytest.raises(IQLError):
+            await validate_export_query(session, permissions, actor_for(user), "nofield = 1")

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -17,7 +19,7 @@ from ieum.core.ids import new_id
 from ieum.modules.identity import contracts as identity
 from ieum.modules.identity.models import GroupMember, User, UserGroup
 from ieum.modules.issues import contracts as issues
-from ieum.modules.issues.models import Issue, IssueType, Workflow, WorkflowState
+from ieum.modules.issues.models import Issue, IssueType, SecurityLevel, Workflow, WorkflowState
 from ieum.modules.org import contracts as org
 from ieum.modules.org.models import Project
 
@@ -171,6 +173,7 @@ class TestIssuesWindowContracts:
             project_id=project.id,
             starts_at=datetime(2026, 9, 1, tzinfo=UTC),
             ends_at=datetime(2026, 9, 30, tzinfo=UTC),
+            principal_ids=frozenset({person.id}),
         )
 
         assert all(isinstance(fact, issues.WindowAgentFact) for fact in facts)
@@ -197,10 +200,44 @@ class TestIssuesWindowContracts:
             project_id=project.id,
             starts_at=datetime(2026, 9, 1, tzinfo=UTC),
             ends_at=datetime(2026, 9, 30, tzinfo=UTC),
+            principal_ids=frozenset(),
         )
         rows = list((await session.execute(stmt)).scalars().all())
 
         assert rows == [inside.id]
+
+    async def test_a_restricted_issue_is_in_neither_for_someone_who_cannot_see_it(
+        self, session: AsyncSession
+    ) -> None:
+        """합계가 목록보다 하나 많으면 숨긴 이슈가 있다고 말하는 셈이다."""
+        project, state, issue_type = await _issue_home(session)
+        allowed, outsider = await _user(session), await _user(session)
+        moment = datetime(2026, 9, 10, tzinfo=UTC)
+        open_one = await _issue(session, project, state, issue_type, 1, created_at=moment)
+        hidden = await _issue(session, project, state, issue_type, 2, created_at=moment)
+        level = SecurityLevel(
+            project_id=project.id,
+            name="Restricted",
+            grantees=[{"kind": "user", "id": str(allowed.id)}],
+        )
+        session.add(level)
+        await session.flush()
+        hidden.security_level_id = level.id
+        await session.flush()
+
+        async def seen_by(user: User) -> tuple[set[UUID], int]:
+            window: dict[str, Any] = {
+                "project_id": project.id,
+                "starts_at": datetime(2026, 9, 1, tzinfo=UTC),
+                "ends_at": datetime(2026, 9, 30, tzinfo=UTC),
+                "principal_ids": frozenset({user.id}),
+            }
+            ids = (await session.execute(issues.window_issue_ids(**window))).scalars()
+            facts = await issues.window_agent_facts(session, **window)
+            return set(ids), sum(fact.total for fact in facts)
+
+        assert await seen_by(allowed) == ({open_one.id, hidden.id}, 2)
+        assert await seen_by(outsider) == ({open_one.id}, 1)
 
 
 async def _issue_home(session: AsyncSession) -> tuple[Project, WorkflowState, IssueType]:

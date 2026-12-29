@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -396,11 +397,15 @@ class TestLinks:
         )
         assert links == 1
 
-    async def test_a_parent_loop_made_across_two_runs_is_refused(
+    async def test_a_parent_loop_made_across_two_runs_is_not_linked(
         self, session: AsyncSession, permissions: PermissionService
     ) -> None:
         """묶음 하나만 보면 안 도는데, **앞선 실행이 이어 둔 부모**와 합치면
-        도는 경우다. 읽는 자리는 묶음만 보므로 이건 잇는 자리가 DB 를 보고 막는다."""
+        도는 경우다. 읽는 자리는 묶음만 보므로 이건 잇는 자리가 DB 를 보고 막는다.
+
+        **앞서 옮긴 이슈는 건드리지 않고**, 이번에 새로 온 이슈가 고리를 만들면
+        그 하나만 못 이었다고 적는다. 통째로 거절하면 옮긴 뒤 트리를 고친
+        프로젝트는 다시는 이어서 옮길 수 없다."""
         person = await _admin(session)
         project = await _project(session)
         service = ImportService(session, permissions)
@@ -411,9 +416,19 @@ class TestLinks:
             Issue(source_id="1", summary="부모", type="Bug", status="Open", parent="2"),
             Issue(source_id="2", summary="자식", type="Bug", status="Closed"),
         ]
-        with pytest.raises(ValidationError) as exc:
-            await service.load(actor_for(person), project_id=project.id, data=_bundle(flipped))
-        assert exc.value.code == "issues.parent_cycle"
+        loaded = await service.load(actor_for(person), project_id=project.id, data=_bundle(flipped))
+        assert loaded.parents_linked == 0
+        parents = dict(
+            (
+                await session.execute(
+                    select(IssueRow.summary, IssueRow.parent_id).where(
+                        IssueRow.project_id == project.id
+                    )
+                )
+            ).all()
+        )
+        assert parents["부모"] is None
+        assert parents["자식"] is not None
 
     async def test_an_unknown_relation_kind_is_named_not_swallowed(
         self, session: AsyncSession, permissions: PermissionService
@@ -582,3 +597,110 @@ class TestItRefusesRatherThanHalfLoading:
                 actor_for(person), project_id=project.id, data=_bundle(issues)
             )
         assert await _count(session, IssueRow, IssueRow.project_id, project.id) == 0
+
+
+class TestWhatPeopleChangedAfterwardsStays:
+    async def test_a_second_run_does_not_undo_the_tree(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        """옮긴 뒤 사람이 부모를 풀었다. 이어서 옮긴다고 되돌리면 안 된다."""
+        person = await _admin(session)
+        project = await _project(session)
+        service = ImportService(session, permissions)
+        await service.load(actor_for(person), project_id=project.id, data=_bundle(_two_issues()))
+        child = (
+            await session.execute(
+                select(IssueRow).where(
+                    IssueRow.project_id == project.id, IssueRow.summary == "자식"
+                )
+            )
+        ).scalar_one()
+        child.parent_id = None
+        await session.flush()
+
+        again = await service.load(
+            actor_for(person), project_id=project.id, data=_bundle(_two_issues())
+        )
+        await session.refresh(child)
+        assert (child.parent_id, again.parents_linked) == (None, 0)
+
+    async def test_a_parent_that_arrives_later_is_linked_then(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        person = await _admin(session)
+        project = await _project(session)
+        service = ImportService(session, permissions)
+        parent, child = _two_issues()
+        orphan = replace(child, parent="")
+        await service.load(actor_for(person), project_id=project.id, data=_bundle([orphan]))
+        loaded = await service.load(
+            actor_for(person), project_id=project.id, data=_bundle([parent, child])
+        )
+        assert loaded.parents_linked == 1
+
+
+class TestWhenItWasFinished:
+    async def test_the_source_time_comes_only_with_a_finished_state(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        """안 채우면 옮겨 온 3년치가 "해결된 적 없음" 이다. Redmine 은 다시 연
+        이슈에도 닫은 시각을 남기므로 상태를 함께 본다."""
+        person = await _admin(session)
+        project = await _project(session)
+        moment = "2023-06-01T02:03:04Z"
+        await ImportService(session, permissions).load(
+            actor_for(person),
+            project_id=project.id,
+            data=_bundle([replace(i, closed_at=moment) for i in _two_issues()]),
+        )
+        rows = (
+            await session.execute(
+                select(IssueRow.summary, IssueRow.resolved_at).where(
+                    IssueRow.project_id == project.id
+                )
+            )
+        ).all()
+        assert dict(rows) == {
+            "부모": None,
+            "자식": datetime(2023, 6, 1, 2, 3, 4, tzinfo=UTC),
+        }
+
+
+class TestBigBundles:
+    async def test_the_lookup_does_not_run_out_of_parameters(self, session: AsyncSession) -> None:
+        """값마다 바인딩을 쓰면 32767 개를 넘는 순간 미리 보기부터 500 이다."""
+        from ieum.modules.imports.repository import ImportedObjectRepository
+
+        project = await _project(session)
+        wanted = [str(n) for n in range(40_000)]
+        repo = ImportedObjectRepository(session)
+        assert (
+            await repo.known_source_ids(
+                project_id=project.id, source_kind="redmine", target_type="issue", source_ids=wanted
+            )
+            == set()
+        )
+
+
+class TestWhatTheAdapterLeftOut:
+    async def test_it_reaches_the_report(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        person = await _admin(session)
+        project = await _project(session)
+        data = write_archive(
+            Archive(
+                manifest=Manifest(
+                    source=Source(kind="redmine", base_url="https://redmine.example.com"),
+                    project=SourceProject(key="p", name="소스"),
+                    taken_at="2026-09-12T00:00:00Z",
+                    omitted=("비공개 메모 2개를 뺐다: 이슈 1",),
+                ),
+                people=[],
+                issues=_two_issues(),
+            )
+        )
+        loaded = await ImportService(session, permissions).load(
+            actor_for(person), project_id=project.id, data=data
+        )
+        assert "비공개 메모 2개를 뺐다: 이슈 1" in loaded.unmoved

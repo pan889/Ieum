@@ -35,8 +35,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ieum.core.context import Actor
 from ieum.core.permissions import PermissionService
+from ieum.modules.issues import permissions as perms
 from ieum.modules.issues.calendar import CalendarEntry, CalendarService, CalendarSprint
-from ieum.modules.issues.models import IssueLink
+from ieum.modules.issues.models import Issue, IssueLink
+from ieum.modules.issues.visibility import visible_issues
 
 #: 간트가 다루는 링크 종류. `blocks` 도 순서를 뜻하는 것처럼 보이지만 시간
 #: 순서가 아니라 **상태 조건**이다("이게 안 끝나면 저걸 못 한다" 는 날짜와
@@ -110,7 +112,7 @@ class GanttService:
         ordered = sorted(base.entries, key=lambda e: (e.starts_on, e.ends_on, e.key))
         inside = {e.id: e for e in ordered}
 
-        links, outside = await self._links(set(inside))
+        links, outside = await self._links(actor, set(inside))
         depends: dict[UUID, list[UUID]] = {row_id: [] for row_id in inside}
         conflicts: list[GanttConflict] = []
         for predecessor, successor in links:
@@ -137,12 +139,16 @@ class GanttService:
             links_outside=outside,
         )
 
-    async def _links(self, ids: set[UUID]) -> tuple[list[tuple[UUID, UUID]], int]:
+    async def _links(self, actor: Actor, ids: set[UUID]) -> tuple[list[tuple[UUID, UUID]], int]:
         """창 안의 `precedes` 링크와, 밖을 가리키는 링크 수.
 
         한쪽 끝이라도 걸리는 링크를 다 읽고 여기서 가른다. 안쪽만 묻는
         질의로는 "밖을 가리킨다" 를 셀 수 없고, 그럼 화면이 화살표가 없는
         이유를 말할 수 없다.
+
+        밖의 상대가 **볼 수 없는 이슈면 세지도 않는다.** 창을 아무리 넓혀도 안
+        나올 것을 "창 밖에 하나 더 있다" 고 말하면, 숨긴 이슈가 있다는 사실이
+        숫자로 샌다.
         """
         if not ids:
             return [], 0
@@ -162,13 +168,24 @@ class GanttService:
             .all()
         )
         drawable: list[tuple[UUID, UUID]] = []
-        outside = 0
+        others: list[UUID] = []
         for link in rows:
             if link.from_issue_id in ids and link.to_issue_id in ids:
                 drawable.append((link.from_issue_id, link.to_issue_id))
             else:
-                outside += 1
-        return drawable, outside
+                others.append(link.to_issue_id if link.from_issue_id in ids else link.from_issue_id)
+        visible = await self._visible(actor, set(others))
+        return drawable, sum(1 for other in others if other in visible)
+
+    async def _visible(self, actor: Actor, ids: set[UUID]) -> set[UUID]:
+        """이 중 볼 수 있는 이슈. 목록과 같은 조건이다."""
+        acl = await self._perms.acl_for(self._s, actor, perms.ISSUE_VIEW)
+        if not ids or acl.is_empty:
+            return set()
+        stmt = select(Issue.id).where(Issue.id.in_(ids), visible_issues(acl.principal_ids))
+        if not acl.is_global:
+            stmt = stmt.where(Issue.project_id.in_(acl.project_ids))
+        return set((await self._s.execute(stmt)).scalars())
 
 
 def _overlap_days(predecessor: CalendarEntry, successor: CalendarEntry) -> int:

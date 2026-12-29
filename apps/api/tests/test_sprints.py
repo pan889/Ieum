@@ -1331,3 +1331,42 @@ class TestMySprints:
         assert one.remaining_issues == 1
         assert one.minutes == 90
         assert one.remaining_minutes == 60
+
+
+class TestHiddenIssuesAreNotCounted:
+    async def test_the_numbers_do_not_give_them_away(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        actor: Actor,
+        project: Project,
+        issue_type: IssueType,
+    ) -> None:
+        """목록은 두 건인데 합계가 셋이면 숨긴 것이 하나 있다고 말하는 셈이다."""
+        service = SprintService(session, permissions)
+        sprint = await service.create(actor, project_id=project.id, name="주기")
+        open_one = await make_issue(
+            session, permissions, actor, project, issue_type, "보이는 것", estimate_minutes=60
+        )
+        await service.assign_issues(
+            actor, sprint_id=sprint.id, issue_ids=[open_one], project_id=project.id
+        )
+        hidden = await _put_my_work_in(
+            session, permissions, actor, project, issue_type, sprint.id, "숨긴 것"
+        )
+        level = SecurityLevel(project_id=project.id, name="Restricted", grantees=[])
+        session.add(level)
+        await session.flush()
+        row = await session.get(Issue, hidden)
+        assert row is not None
+        row.security_level_id = level.id
+        await session.flush()
+
+        [view] = await service.list_for(actor, project.id)
+        assert view.totals.issues == 1
+
+        await service.start(actor, sprint.id)
+        [point] = await service.burndown(actor, sprint.id)
+        assert point.total_issues == 1
+        # 내 일이라고는 숨긴 것뿐이다. 볼 수 없으니 내 주기도 아니다.
+        assert await service.list_mine(actor) == []

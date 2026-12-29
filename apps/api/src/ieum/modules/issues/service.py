@@ -69,6 +69,8 @@ log = get_logger(__name__)
 
 MAX_LABELS = 30
 MAX_SUBTASK_DEPTH = 3
+#: 추정의 상한. 열(int4)이 담는 가장 큰 값이다 — 넘으면 저장이 500 으로 죽는다.
+MAX_ESTIMATE_MINUTES = 2**31 - 1
 
 #: 사용자가 직접 고칠 수 있는 필드. 여기 없는 필드는 전용 경로로만 바뀐다
 #: (state_id 는 전이로, key_seq 는 채번으로, version 은 저장 시 자동으로).
@@ -97,6 +99,8 @@ _UUID_CHANGES = frozenset({"assignee_id", "parent_id", "category_id", "fix_versi
 _DATE_CHANGES = frozenset({"start_date", "due_date"})
 _INT_CHANGES = frozenset({"priority", "estimate_minutes", "progress"})
 _TEXT_CHANGES = frozenset({"summary", "description"})
+#: 바뀌면 조상의 진행률이나 트리 모양이 달라지는 필드.
+_TREE_CHANGES = frozenset({"parent_id", "progress", "estimate_minutes"})
 #: null 로 비울 수 있는 필드. 나머지에 null 이 오면 거절한다.
 _NULLABLE_CHANGES = EDITABLE_FIELDS - {"summary", "priority", "progress"}
 
@@ -135,6 +139,8 @@ def _coerce_change(field: str, value: Any) -> Any:
         # bool 은 int 의 서브클래스다. True 가 우선순위 1 이 되면 안 된다.
         if isinstance(value, bool) or not isinstance(value, int):
             raise _bad_change(field, "정수")
+        if field == "estimate_minutes" and not 0 <= value <= MAX_ESTIMATE_MINUTES:
+            raise _bad_change(field, f"0~{MAX_ESTIMATE_MINUTES} 분")
         return value
     if field in _TEXT_CHANGES:
         if not isinstance(value, str):
@@ -309,7 +315,8 @@ class IssueService:
     async def get_by_key(self, actor: Actor, key: str) -> IssueView:
         """`PROJ-123` 형태의 표시용 키로 조회한다."""
         project_key, _, raw_seq = key.rpartition("-")
-        if not project_key or not raw_seq.isdigit():
+        # `isdigit` 만 보면 `²` 같은 글자도 숫자라 `int` 가 터진다.
+        if not project_key or not (raw_seq.isascii() and raw_seq.isdigit()):
             raise ValidationError(
                 "이슈 키 형식이 아니다. 예: PROJ-123",
                 code="issues.invalid_key",
@@ -401,7 +408,12 @@ class IssueService:
         return await self.create_authorized(actor, payload)
 
     async def create_authorized(
-        self, actor: Actor, payload: NewIssue, *, anonymous: bool = False
+        self,
+        actor: Actor,
+        payload: NewIssue,
+        *,
+        anonymous: bool = False,
+        require_fields: bool = True,
     ) -> IssueView:
         """`issue.create` 를 **보지 않고** 만든다. 호출자가 이미 판단했을 때만.
 
@@ -420,6 +432,8 @@ class IssueService:
         `anonymous` 는 게스트 요청용이다. 신고자를 NULL 로 둔다 — 계정이
         없는 사람을 `reporter_id` 에 넣을 수 없고(FK), 아무 계정에 붙이면
         증명 없이 남의 이름으로 티켓을 만드는 일이 된다.
+
+        `require_fields` 는 폼이 없는 통로(메일)가 끈다 (`contracts.create_ticket`).
         """
         project = await org.get_project(self._s, payload.project_id)
         if project is None:
@@ -442,6 +456,7 @@ class IssueService:
         labels = self._validate_labels(payload.labels)
 
         if payload.parent_id is not None:
+            await self._issues.lock_tree(payload.project_id)
             await self._validate_parent(payload.project_id, payload.parent_id)
         if payload.assignee_id is not None:
             await self._perms.require(
@@ -450,12 +465,13 @@ class IssueService:
                 perms.ISSUE_ASSIGN,
                 scope=Scope.project(payload.project_id),
             )
+            await self._check_references(payload.project_id, {"assignee_id": payload.assignee_id})
 
         validated = await self._validate_custom_fields(
             project_id=payload.project_id,
             issue_type_id=issue_type.id,
             values=payload.custom_fields,
-            require_all=True,
+            require_all=require_fields,
         )
 
         # 채번은 UPDATE ... RETURNING 으로 원자적으로 한다 (data-model).
@@ -520,6 +536,7 @@ class IssueService:
     ) -> IssueView:
         issue = await self._require_issue(issue_id)
         await self._require_edit(actor, issue)
+        issue = await self._lock(issue, tree=bool(_TREE_CHANGES & set(changes)))
         self._check_version(issue, expected_version)
 
         unknown = sorted(set(changes) - EDITABLE_FIELDS)
@@ -550,7 +567,10 @@ class IssueService:
             self._validate_priority(changes["priority"])
         if "progress" in changes:
             self._validate_progress(changes["progress"])
-        if changes.get("parent_id") is not None:
+        await self._check_references(
+            issue.project_id, {k: v for k, v in changes.items() if v != getattr(issue, k)}
+        )
+        if changes.get("parent_id") not in (None, issue.parent_id):
             await self._validate_parent(issue.project_id, changes["parent_id"], child_id=issue.id)
 
         # 떠나는 부모. 아래 롤업이 새 부모 쪽만 오르면 이쪽은 나간 자식을
@@ -627,6 +647,7 @@ class IssueService:
             scope=Scope.project(issue.project_id),
             subject=issue,
         )
+        issue = await self._lock(issue, tree=True)
         if issue.is_archived:
             return issue
 
@@ -722,6 +743,8 @@ class IssueService:
             scope=Scope.project(issue.project_id),
             subject=issue,
         )
+        # 후처리가 진행률을 바꾸고 부모가 따라 움직인다. 그래서 트리째 잡는다.
+        issue = await self._lock(issue, tree=True)
         self._check_version(issue, expected_version)
 
         row = await self._workflows.transition(transition_id)
@@ -776,8 +799,13 @@ class IssueService:
             }
         ]
         issue.state_id = target.id
+        derived = await has_children(self._s, issue.id)
 
         for change in apply_post_functions(spec, ctx):
+            if derived and change.field == "progress":
+                # 하위 이슈가 있으면 진행률은 계산값이다(`update` 와 같은 규칙).
+                # 여기서 덮으면 아무것도 안 끝난 부모가 100% 로 보인다.
+                continue
             if not hasattr(issue, change.field):
                 raise ValidationError(
                     f"후처리가 존재하지 않는 필드를 건드린다: {change.field}",
@@ -807,6 +835,7 @@ class IssueService:
                 actor_id=actor.user_id,
                 from_state=current.name if current else None,
                 to_state=target.name,
+                to_state_id=target.id,
                 to_state_category=target.category,
                 assignee_id=issue.assignee_id,
                 reporter_id=issue.reporter_id,
@@ -814,7 +843,8 @@ class IssueService:
         )
         await self._s.flush()
         # 전이 후처리가 progress 를 바꾼다(Resolve → 100). 부모도 따라 움직여야 한다.
-        await recompute_ancestors(self._s, issue.id)
+        # 자신부터 오른다 — 예전에 덮인 부모의 계산값이 여기서 바로잡힌다.
+        await recompute_from(self._s, issue.id)
         return await self.to_view(issue)
 
     # ── 관계 ────────────────────────────────────────────────────
@@ -927,6 +957,20 @@ class IssueService:
             raise NotFoundError("이슈를 찾을 수 없다.")
         return issue
 
+    async def _lock(self, issue: Issue, *, tree: bool) -> Issue:
+        """고치기 전에 잡는다. **버전은 이 뒤에 견준다** — 앞에서 견주면 같은
+        버전을 읽은 두 요청이 둘 다 통과하고, 한쪽의 수정이 말없이 사라진다.
+
+        `tree` 는 부모·자식·진행률이 움직일 때 켠다. 순서는 언제나 트리 → 행이다
+        (`IssueRepository.lock_tree`).
+        """
+        if tree:
+            await self._issues.lock_tree(issue.project_id)
+        locked = await self._issues.lock(issue.id)
+        if locked is None:
+            raise NotFoundError("이슈를 찾을 수 없다.")
+        return locked
+
     async def _require_edit(self, actor: Actor, issue: Issue) -> None:
         """모든 이슈 수정 권한이 없으면 '자신이 보고한 이슈' 권한을 본다."""
         scope = Scope.project(issue.project_id)
@@ -1028,11 +1072,34 @@ class IssueService:
             if child_id in ancestors:
                 raise ValidationError("부모-자식 관계가 순환한다.", code="issues.parent_cycle")
         depth = len(await self._issues.ancestor_ids(parent_id))
-        if depth >= MAX_SUBTASK_DEPTH:
+        # 옮기는 쪽이 하위를 데리고 오면 그 높이까지 센다.
+        height = 1 if child_id is None else await self._issues.subtree_height(child_id)
+        if depth + height > MAX_SUBTASK_DEPTH:
             raise ValidationError(
                 f"하위 이슈는 {MAX_SUBTASK_DEPTH}단계까지다.",
                 code="issues.subtask_too_deep",
                 details={"max_depth": MAX_SUBTASK_DEPTH},
+            )
+
+    async def _check_references(self, project_id: UUID, changes: dict[str, Any]) -> None:
+        """담당자·분류·버전이 실존하는지. 안 보면 외래 키 위반이 500 으로 나간다."""
+        missing: list[str] = []
+        assignee = changes.get("assignee_id")
+        if assignee is not None and not await identity.get_users(self._s, [assignee]):
+            missing.append("assignee_id")
+        version = changes.get("fix_version_id")
+        if version is not None and version not in {
+            v.id for v in await self._versions.list_for(project_id)
+        }:
+            missing.append("fix_version_id")
+        category = changes.get("category_id")
+        if category is not None and not await self._issues.category_in(project_id, category):
+            missing.append("category_id")
+        if missing:
+            raise ValidationError(
+                "가리키는 대상을 찾을 수 없다.",
+                code="issues.invalid_field_reference",
+                details={"fields": missing},
             )
 
     async def _validate_custom_fields(

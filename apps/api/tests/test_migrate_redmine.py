@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from ieum.migrate.redmine import Client, RedmineError, _issue, _people
+from ieum.migrate.redmine import Client, RedmineError, _issue, _people, export_project
 
 FIXTURES = Path(__file__).parent / "fixtures" / "redmine"
 
@@ -158,3 +158,45 @@ class TestTheAddressIsCheckedBeforeAnythingIsOpened:
 
     def test_a_plain_https_address_is_fine(self) -> None:
         assert Client("https://redmine.example.com/", "key")._base == "https://redmine.example.com"
+
+
+class _Tracker:
+    """이슈 둘짜리 Redmine. 하나는 비공개이고, 나머지에 비공개 메모가 있다."""
+
+    def get(self, path: str, **params: str | int) -> dict[str, Any]:
+        if path.startswith("/projects/"):
+            return _load("project")
+        name = path.removeprefix("/issues/").removesuffix(".json")
+        body = _load(f"issue-{name}")
+        if name == "3":
+            body["issue"]["is_private"] = True
+        else:
+            spoken = [j for j in body["issue"]["journals"] if j["notes"]]
+            spoken[0]["private_notes"] = True
+        return body
+
+    def paged(self, path: str, key: str, **params: str | int) -> list[dict[str, Any]]:
+        return _load("users")["users"] if key == "users" else [{"id": 2}, {"id": 3}]
+
+
+class TestPrivateThingsStayBehind:
+    def test_private_notes_are_not_comments(self) -> None:
+        """묶음의 코멘트는 받는 쪽에서 **누구나 보는 글**이 된다."""
+        detail = _detail("issue-2")
+        spoken = [j for j in detail["journals"] if j["notes"]]
+        spoken[0]["private_notes"] = True
+        assert [c.body for c in _issue(detail).comments] == [
+            spoken[1]["notes"].replace("\r\n", "\n").strip()
+        ]
+
+    def test_it_says_how_many_it_left_behind(self) -> None:
+        archive = export_project(
+            _Tracker(),  # type: ignore[arg-type]
+            "p",
+            base_url="https://redmine.example.com",
+        )
+        assert [i.source_id for i in archive.issues] == ["2"]
+        assert archive.manifest.omitted == (
+            "비공개 이슈 1건을 뺐다: 3",
+            "비공개 메모 1개를 뺐다: 이슈 2",
+        )

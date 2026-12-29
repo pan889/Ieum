@@ -255,7 +255,7 @@ async def export_issues(
     검색(1000건 상한)과 다른 경로다 — 내보내기는 "전부 달라" 는 요청이라
     같은 상한을 쓸 수 없다 (query-language.md 3절).
     """
-    validate_export_query(body.iql)
+    await validate_export_query(session, permissions, actor, body.iql)
     stamp = utcnow().strftime("%Y%m%d-%H%M%S")
     return StreamingResponse(
         stream_csv(session, permissions, actor, body.iql),

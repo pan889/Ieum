@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
+from ieum.core.time import zone_or_utc
 from ieum.modules.issues.iql.ast import Operator
 
 
@@ -142,6 +143,10 @@ class FunctionContext:
     timezone: str = "UTC"
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
 
+    @property
+    def zone(self) -> tzinfo:
+        return zone_or_utc(self.timezone)
+
 
 @dataclass(frozen=True, slots=True)
 class FunctionSpec:
@@ -153,12 +158,24 @@ class FunctionSpec:
     evaluate: Callable[[FunctionContext, list[Any]], Any]
 
 
+#: 날짜 함수가 받는 이동 폭의 상한. 달로 세어도 `datetime` 이 담는 해(1~9999)
+#: 를 벗어나지 않는 값이다 — 넘으면 `OverflowError` 가 500 으로 나간다.
+MAX_OFFSET = 20_000
+
+
+def is_offset(value: Any) -> bool:
+    """날짜 함수의 인자로 쓸 수 있는 값인가. 컴파일러가 평가 전에 묻는다."""
+    return isinstance(value, int) and not isinstance(value, bool) and abs(value) <= MAX_OFFSET
+
+
 def _offset(args: list[Any]) -> int:
     return int(args[0]) if args else 0
 
 
 def _day_start(ctx: FunctionContext, days: int) -> datetime:
-    base = ctx.now + timedelta(days=days)
+    # **그 사람의 벽시계로 옮긴 뒤에 자른다.** UTC 로 자르면 서울에서는 아침
+    # 9시까지 "오늘" 이 어제다.
+    base = ctx.now.astimezone(ctx.zone) + timedelta(days=days)
     return base.replace(hour=0, minute=0, second=0, microsecond=0)
 
 

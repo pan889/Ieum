@@ -23,7 +23,8 @@ from ieum.core.pagination import PageRequest
 from ieum.core.permissions import PermissionService, Scope
 from ieum.modules.identity import contracts as identity
 from ieum.modules.issues import permissions as perms
-from ieum.modules.issues.iql.parser import parse
+from ieum.modules.issues.iql import errors as iql_errors
+from ieum.modules.issues.iql.parser import MAX_QUERY_LENGTH, parse
 from ieum.modules.issues.models import BOARD_SPRINT_MODES, Board, Issue, Sprint
 from ieum.modules.issues.search import SearchService
 from ieum.modules.issues.service import IssueService, IssueView
@@ -158,11 +159,12 @@ class BoardService:
         await self._perms.require(
             self._s, actor, perms.BOARD_MANAGE, scope=Scope.project(project_id)
         )
-        parsed = self._validate_columns(columns)
+        parsed = await self._validate_columns(actor, columns)
         self._validate_swimlane(swimlane_by)
         self._validate_sprint_mode(sprint_mode)
+        base_iql = (base_iql or "").strip() or None
         if base_iql:
-            parse(base_iql)
+            await self._check_fragment(actor, base_iql)
         await self._require_unique_name(project_id, name)
 
         board = Board(
@@ -173,6 +175,7 @@ class BoardService:
             base_iql=base_iql,
             sprint_mode=sprint_mode,
         )
+        await self._check_length(board, parsed)
         self._s.add(board)
         await self._s.flush()
         return board
@@ -198,11 +201,13 @@ class BoardService:
             await self._require_unique_name(board.project_id, name, exclude=board.id)
             board.name = name
         if columns is not None:
-            board.columns = [c.as_dict() for c in self._validate_columns(columns)]
+            board.columns = [c.as_dict() for c in await self._validate_columns(actor, columns)]
         if clear_base_iql:
             board.base_iql = None
         elif base_iql is not None:
-            parse(base_iql)
+            base_iql = base_iql.strip() or None
+            if base_iql:
+                await self._check_fragment(actor, base_iql)
             board.base_iql = base_iql
         if clear_swimlane:
             board.swimlane_by = None
@@ -212,6 +217,9 @@ class BoardService:
         if sprint_mode is not None:
             self._validate_sprint_mode(sprint_mode)
             board.sprint_mode = sprint_mode
+        if columns is not None or base_iql is not None:
+            stored = [BoardColumn.parse(raw, i) for i, raw in enumerate(board.columns)]
+            await self._check_length(board, stored)
         await self._s.flush()
         return board
 
@@ -474,7 +482,38 @@ class BoardService:
             parts.append(f"({column.iql})")
         return " AND ".join(parts)
 
-    def _validate_columns(self, columns: list[dict[str, Any]]) -> list[BoardColumn]:
+    async def _check_fragment(self, actor: Actor, iql: str) -> None:
+        """보드에 끼워 넣을 조건 조각. **열 때와 같은 모양으로** 확인한다.
+
+        조각은 괄호로 싸여 다른 조건과 AND 로 묶인다(`_combine`). 그 안에서
+        `ORDER BY` 는 문법 오류이고, 컬럼 하나가 그러면 보드 전체가 안 열린다.
+        """
+        query = await SearchService(self._s, self._perms).check(actor, iql)
+        if query.order_by:
+            span = query.order_by[0].field.span
+            raise iql_errors.syntax_error(
+                "보드의 조건에는 ORDER BY 를 쓸 수 없다",
+                offset=span.offset if span else 0,
+                length=span.length if span else 1,
+            )
+        # 괄호 한 겹이 더 붙는다. 깊이 상한에 딱 걸린 조각이 여기서 걸린다.
+        parse(f"({iql})")
+
+    async def _check_length(self, board: Board, columns: list[BoardColumn]) -> None:
+        """조각은 저마다 상한 안이어도 **합치면** 넘을 수 있고, 그러면 안 열린다."""
+        scope_iql = await self._project_scope(board.project_id)
+        # 스프린트 이름은 나중에 정해진다. 가장 긴 이름이 올 것으로 본다.
+        sprint = BoardSprint(id=board.project_id, name="x" * 200)
+        for column in columns:
+            if len(self._combine(scope_iql, board, column, sprint)) > MAX_QUERY_LENGTH:
+                raise iql_errors.syntax_error(
+                    f"보드 조건과 컬럼 조건을 합치면 너무 길다 ({MAX_QUERY_LENGTH}자 제한)",
+                    offset=0,
+                )
+
+    async def _validate_columns(
+        self, actor: Actor, columns: list[dict[str, Any]]
+    ) -> list[BoardColumn]:
         if not columns:
             raise ValidationError("컬럼을 하나 이상 정의해야 한다.", code="issues.board_no_columns")
         if len(columns) > MAX_COLUMNS:
@@ -487,7 +526,7 @@ class BoardService:
         # 저장 시점에 IQL 을 검증한다. 깨진 컬럼은 보드를 열 때 터진다.
         for column in parsed:
             if column.iql:
-                parse(column.iql)
+                await self._check_fragment(actor, column.iql)
         names = [c.name for c in parsed]
         if len(set(names)) != len(names):
             raise ValidationError("컬럼 이름이 겹친다.", code="issues.board_duplicate_column")

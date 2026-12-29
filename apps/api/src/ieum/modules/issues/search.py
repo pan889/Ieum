@@ -22,13 +22,15 @@ from ieum.core.exceptions import (
 )
 from ieum.core.pagination import Page, PageRequest, cursor_field
 from ieum.core.pagination import offset as offset_field
-from ieum.core.permissions import PermissionService
+from ieum.core.permissions import Acl, PermissionService
 from ieum.modules.identity import contracts as identity
 from ieum.modules.issues import permissions as perms
 from ieum.modules.issues.iql import errors as iql_errors
+from ieum.modules.issues.iql.ast import Query
 from ieum.modules.issues.iql.compiler import (
     MAX_RESULTS,
     compile_query,
+    contains_pattern,
     project_keys_in,
 )
 from ieum.modules.issues.iql.parser import parse
@@ -108,26 +110,34 @@ class SearchService:
     async def validate(self, actor: Actor, iql: str) -> ValidationResult:
         """문법·필드 검증. 실행하지 않는다.
 
-        컴파일까지 돌려야 필드·연산자·함수 오류를 잡을 수 있다. 파싱만으로는
-        `assigne = x` 같은 오타를 통과시킨다.
+        타이핑 중에 불리므로 오류를 던지지 않고 담아 준다. 저장하는 자리는
+        `check` 를 쓴다.
         """
-        from ieum.core.permissions import Acl
-
         try:
-            query = parse(iql)
-            compile_query(
-                query,
-                # 검증에만 쓰는 ACL. 실제 실행은 search() 가 진짜 ACL 로 한다.
-                acl=Acl(permission=perms.ISSUE_VIEW, is_global=True),
-                ctx=self._context(actor),
-                project_ids=await self._resolve_projects(query),
-            )
+            query = await self.check(actor, iql)
         except iql_errors.IQLError as exc:
             return ValidationResult(
                 valid=False,
                 error={"code": exc.code, "message": exc.message, **exc.details},
             )
         return ValidationResult(valid=True, fields=sorted(_referenced_fields(query)))
+
+    async def check(self, actor: Actor, iql: str) -> Query:
+        """실행하면 통할 질의인가. 아니면 `IQLError` 다.
+
+        컴파일까지 돌려야 필드·연산자·함수 오류를 잡을 수 있다. 파싱만으로는
+        `assigne = x` 같은 오타를 통과시키고, 그 질의를 저장하면 **열 때마다**
+        실패한다.
+        """
+        query = parse(iql)
+        compile_query(
+            query,
+            # 검증에만 쓰는 ACL. 실제 실행은 search() 가 진짜 ACL 로 한다.
+            acl=Acl(permission=perms.ISSUE_VIEW, is_global=True),
+            ctx=self._context(actor),
+            project_ids=await self._resolve_projects(query),
+        )
+        return query
 
     async def search(
         self,
@@ -228,6 +238,23 @@ class SearchService:
         rows = list((await self._s.execute(stmt.limit(limit + 1))).scalars().all())
         return rows[:limit], len(rows) > limit
 
+    async def count(
+        self, actor: Actor, iql: str, *, extra_where: ColumnElement[bool] | None = None
+    ) -> int:
+        """몇 건인가. 상한이 없다 — 세는 값은 잘리면 거짓말이 된다."""
+        acl = await self._perms.acl_for(self._s, actor, perms.ISSUE_VIEW)
+        query = parse(iql)
+        compiled = compile_query(
+            query,
+            acl=acl,
+            ctx=self._context(actor),
+            project_ids=await self._resolve_projects(query),
+        )
+        stmt = compiled.apply_for_aggregate(select(func.count(func.distinct(Issue.id))))
+        if extra_where is not None:
+            stmt = stmt.where(extra_where)
+        return int((await self._s.execute(stmt)).scalar_one())
+
     # ── 자동완성 ────────────────────────────────────────────────
 
     async def suggest(self, actor: Actor, iql: str, offset: int, limit: int = 20) -> SuggestResult:
@@ -326,7 +353,7 @@ class SearchService:
         if where is not None:
             stmt = stmt.where(where)
         if ctx.prefix:
-            stmt = stmt.where(func.lower(column).like(f"%{ctx.prefix.lower()}%"))
+            stmt = stmt.where(column.ilike(contains_pattern(ctx.prefix)))
         rows = (await self._s.execute(stmt)).scalars().all()
         return [self._value(ctx, str(row)) for row in rows]
 
@@ -350,7 +377,7 @@ class SearchService:
         if not acl.is_global:
             stmt = stmt.where(Issue.project_id.in_(acl.project_ids))
         if ctx.prefix:
-            stmt = stmt.where(func.lower(IssueLabel.label).like(f"%{ctx.prefix.lower()}%"))
+            stmt = stmt.where(IssueLabel.label.ilike(contains_pattern(ctx.prefix)))
         rows = (await self._s.execute(stmt)).scalars().all()
         return [self._value(ctx, row) for row in rows]
 
@@ -383,7 +410,7 @@ class SearchService:
             FieldDefinition.key == ctx.custom_key
         )
         row = (await self._s.execute(stmt)).one_or_none()
-        if row is None or row.kind not in {"select", "multiselect"}:
+        if row is None or row.kind not in {"select", "multi_select"}:
             return []
         options = row.config.get("options", [])
         return [self._value(ctx, option) for option in options if isinstance(option, str)]
@@ -403,8 +430,8 @@ class SavedFilterService:
         description: str | None = None,
         is_shared: bool = False,
     ) -> SavedFilter:
-        # 저장 전에 파싱한다. 깨진 필터를 저장하면 나중에 실행할 때 터진다.
-        parse(iql)
+        # 저장 전에 컴파일해 본다. 깨진 필터를 저장하면 나중에 실행할 때 터진다.
+        await SearchService(self._s, self._perms).check(actor, iql)
 
         existing = (
             await self._s.execute(
@@ -463,8 +490,8 @@ class SavedFilterService:
             raise PermissionDeniedError("남의 필터는 고칠 수 없다.")
 
         if iql is not None:
-            # 저장 전에 파싱한다. 깨진 필터를 저장하면 실행할 때 터진다.
-            parse(iql)
+            # 저장 전에 컴파일해 본다. 깨진 필터를 저장하면 실행할 때 터진다.
+            await SearchService(self._s, self._perms).check(actor, iql)
             row.iql = iql
 
         if name is not None and name != row.name:

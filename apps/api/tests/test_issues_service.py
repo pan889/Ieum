@@ -285,6 +285,7 @@ class TestCreate:
         view = await IssueService(session, permissions).create(
             actor, NewIssue(project_id=project.id, type_id=issue_type.id, summary="x")
         )
+        await session.flush()
         rows = (
             (
                 await session.execute(
@@ -1422,6 +1423,7 @@ class TestMentions:
 
 
 async def _latest_outbox(session: AsyncSession, event_type: str) -> OutboxEvent:
+    await session.flush()
     row = (
         await session.execute(
             select(OutboxEvent)
@@ -1654,3 +1656,126 @@ class TestProgressRollup:
             actor, view.issue.id, {"progress": 42}
         )
         assert updated.issue.progress == 42
+
+
+class TestMovingASubtree:
+    async def test_the_whole_branch_counts_toward_the_limit(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        user: User,
+        project: Project,
+        issue_type: IssueType,
+    ) -> None:
+        """옮기는 이슈의 깊이만 보면, 하위를 데려오면서 상한을 넘는다."""
+        actor = await full_access(session, user, project)
+        service = IssueService(session, permissions)
+
+        async def make(summary: str, parent: UUID | None = None) -> UUID:
+            view = await service.create(
+                actor,
+                NewIssue(
+                    project_id=project.id,
+                    type_id=issue_type.id,
+                    summary=summary,
+                    parent_id=parent,
+                ),
+            )
+            await session.flush()
+            return view.issue.id
+
+        top = await make("위")
+        middle = await make("가운데", top)
+        branch = await make("가지")
+        await make("가지의 아이", branch)
+
+        with pytest.raises(ValidationError) as exc:
+            await service.update(actor, branch, {"parent_id": middle})
+        assert exc.value.code == "issues.subtask_too_deep"
+        # 한 단 위로는 들어간다.
+        await service.update(actor, branch, {"parent_id": top})
+
+
+class TestADerivedProgressStaysDerived:
+    async def test_a_transition_does_not_overwrite_it(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        user: User,
+        project: Project,
+        issue_type: IssueType,
+    ) -> None:
+        """부모를 끝냈다고 하위가 끝난 것은 아니다. 손으로 못 적는 값을 전이
+        후처리가 100 으로 덮고 있었다."""
+        actor = await full_access(session, user, project)
+        service = IssueService(session, permissions)
+        parent = (
+            await service.create(
+                actor, NewIssue(project_id=project.id, type_id=issue_type.id, summary="부모")
+            )
+        ).issue.id
+        await service.create(
+            actor,
+            NewIssue(
+                project_id=project.id, type_id=issue_type.id, summary="자식", parent_id=parent
+            ),
+        )
+        await session.flush()
+        for name in ("Start progress", "Resolve"):
+            available = await service.available_transitions(actor, parent)
+            await service.transition(actor, parent, next(t.id for t in available if t.name == name))
+        row = await session.get(Issue, parent)
+        assert row is not None
+        assert row.progress == 0
+
+
+class TestReferencesThatDoNotExist:
+    @pytest.mark.parametrize(
+        ("changes", "code"),
+        [
+            ({"estimate_minutes": -5}, "issues.invalid_field_value"),
+            ({"estimate_minutes": 99999999999}, "issues.invalid_field_value"),
+            ({"assignee_id": new_id()}, "issues.invalid_field_reference"),
+            ({"category_id": new_id()}, "issues.invalid_field_reference"),
+            ({"fix_version_id": new_id()}, "issues.invalid_field_reference"),
+        ],
+    )
+    async def test_it_is_a_user_error_not_a_crash(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        user: User,
+        project: Project,
+        issue_type: IssueType,
+        changes: dict[str, object],
+        code: str,
+    ) -> None:
+        actor = await full_access(session, user, project)
+        service = IssueService(session, permissions)
+        view = await service.create(
+            actor, NewIssue(project_id=project.id, type_id=issue_type.id, summary="x")
+        )
+        with pytest.raises(ValidationError) as exc:
+            await service.update(actor, view.issue.id, dict(changes))
+        assert exc.value.code == code
+
+    async def test_creating_with_a_stranger_is_refused_too(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        user: User,
+        project: Project,
+        issue_type: IssueType,
+    ) -> None:
+        actor = await full_access(session, user, project)
+        with pytest.raises(ValidationError) as exc:
+            await IssueService(session, permissions).create(
+                actor,
+                NewIssue(
+                    project_id=project.id,
+                    type_id=issue_type.id,
+                    summary="x",
+                    assignee_id=new_id(),
+                ),
+            )
+        assert exc.value.code == "issues.invalid_field_reference"

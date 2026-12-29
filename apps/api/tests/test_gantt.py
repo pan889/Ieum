@@ -32,6 +32,7 @@ from ieum.modules.issues.gantt import GanttService
 from ieum.modules.issues.models import (
     Issue,
     IssueType,
+    SecurityLevel,
     Workflow,
     WorkflowState,
     WorkflowTransition,
@@ -400,4 +401,36 @@ class TestOnlyPrecedes:
         )
         assert view.conflicts == []
         assert all(row.depends_on == () for row in view.rows)
+        assert view.links_outside == 0
+
+
+class TestAHiddenNeighbour:
+    async def test_it_is_not_even_counted(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        actor: Actor,
+        project: Project,
+        issue_type: IssueType,
+    ) -> None:
+        """창을 넓혀도 안 나올 것을 "밖에 하나 더" 라고 세면, 숨긴 이슈가
+        있다는 사실이 숫자로 샌다."""
+        inside = await make_issue(
+            session, permissions, actor, project, issue_type, "안", due=date(2026, 9, 10)
+        )
+        hidden = await make_issue(
+            session, permissions, actor, project, issue_type, "숨긴 것", due=date(2026, 12, 20)
+        )
+        await link(session, permissions, actor, inside, hidden)
+        level = SecurityLevel(project_id=project.id, name="Restricted", grantees=[])
+        session.add(level)
+        await session.flush()
+        row = await session.get(Issue, hidden)
+        assert row is not None
+        row.security_level_id = level.id
+        await session.flush()
+
+        view = await GanttService(session, permissions).window(
+            actor, project_id=project.id, starts_on=FROM, ends_on=TO, today=TODAY
+        )
         assert view.links_outside == 0

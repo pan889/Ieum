@@ -106,6 +106,10 @@ class Manifest:
     """뽑은 시각(ISO-8601). 소스가 그 뒤로 바뀐 것은 안 넘어온다."""
     adapter: str = ""
     format: int = FORMAT_VERSION
+    omitted: tuple[str, ...] = ()
+    """어댑터가 **일부러 안 실은 것.** 사람이 읽을 한 줄씩이고 적재 보고에 그대로
+    올라간다. 없어도 되는 칸이라 포맷의 판은 그대로다 — 예전 묶음에는 이 칸이
+    없고, 예전 서버는 이 칸을 모르고 지나간다."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +241,7 @@ def write_archive(archive: Archive) -> bytes:
         },
         "taken_at": archive.manifest.taken_at,
         "adapter": archive.manifest.adapter,
+        "omitted": list(archive.manifest.omitted),
         # 받는 쪽이 읽기 전에 규모를 알 수 있게. 미리 보기가 이것을 먼저 보여 준다.
         "counts": {
             "people": len(archive.people),
@@ -433,6 +438,9 @@ def _manifest(body: dict[str, Any]) -> Manifest:
     key = _need_str(project, "key", where=where)
     if not key:
         raise ArchiveError(f"{where}: `project.key` 가 비었다")
+    omitted = body.get("omitted", [])
+    if not isinstance(omitted, list) or not all(isinstance(x, str) for x in omitted):
+        raise ArchiveError(f"{where}: `omitted` 는 문자열 목록이라야 한다")
     return Manifest(
         source=Source(
             kind=kind,
@@ -447,6 +455,7 @@ def _manifest(body: dict[str, Any]) -> Manifest:
         taken_at=_need_str(body, "taken_at", where=where),
         adapter=_need_str(body, "adapter", where=where),
         format=version,
+        omitted=tuple(omitted),
     )
 
 

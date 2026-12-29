@@ -8,19 +8,26 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
     ColumnElement,
+    Date,
+    DateTime,
+    Numeric,
     Select,
     SQLColumnExpression,
     Text,
     and_,
+    case,
     exists,
+    false,
     func,
     literal,
     not_,
@@ -58,10 +65,12 @@ from ieum.modules.issues.iql.history import HistorySpec, WindowKind
 from ieum.modules.issues.iql.registry import (
     FIELDS,
     FUNCTIONS,
+    MAX_OFFSET,
     FieldSpec,
     FieldType,
     FunctionContext,
     coerce_date,
+    is_offset,
     known_field_names,
     known_function_names,
 )
@@ -75,31 +84,11 @@ from ieum.modules.issues.models import (
     WorkflowState,
     Worklog,
 )
+from ieum.modules.issues.repository import MAX_KEY_SEQ
 from ieum.modules.issues.visibility import visible_issues
 
 #: 결과 상한. 내보내기는 별도 경로를 쓴다 (query-language.md 3절).
 MAX_RESULTS = 1000
-
-
-def _as_instant(value: Any) -> datetime:
-    """창 경계 두 개를 견줄 수 있는 값으로. **앞뒤 검사에만 쓴다.**
-
-    `2026-01-01` 같은 리터럴은 `date` 로, `now()` 같은 함수는 tz 가 붙은
-    `datetime` 으로 온다. 파이썬은 그 둘을 그대로 견주면 `TypeError` 를 내는데
-    그건 `IQLError` 가 아니라서 400 이 아니라 **500** 이 됐다 — 문법도 필드도
-    맞는 질의인데 에디터는 어디가 틀렸는지 못 보여 줬고, 저장 필터에 넣어 두면
-    열 때마다 터졌다.
-
-    질의에 실려 나가는 값은 건드리지 않는다. Postgres 는 `date` 든
-    `timestamptz` 든 알아서 맞춰 비교하므로, 여기서 맞출 것은 앞뒤뿐이다.
-    tz 가 없는 값은 UTC 로 본다 — 둘 다 같은 규칙을 쓰므로 대소는 변하지 않는다.
-    """
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    if isinstance(value, date):
-        return datetime(value.year, value.month, value.day, tzinfo=UTC)
-    # 날짜가 아닌 값은 `_instant` 가 이미 걸렀다.
-    raise TypeError(f"창 경계로 쓸 수 없는 값: {value!r}")  # pragma: no cover
 
 
 def _window_conditions(window: tuple[Any, Any] | None) -> list[ColumnElement[bool]]:
@@ -160,7 +149,58 @@ _JOINS: dict[str, Any] = {
 
 #: 바깥으로 걸어야 하는 조인. 안쪽으로 걸면 그 값이 없는 이슈가 통째로
 #: 사라진다 — 조건에서는 결과가 줄고, 세는 질의에서는 **총계가 안 맞는다.**
-_OUTER_JOINS = frozenset({"sprint", "labels"})
+_OUTER_JOINS = frozenset({"sprint", "labels", "parent"})
+
+#: 부정 연산자. 값이 없는 이슈도 답에 넣어야 한다(`Compiler._apply`).
+_NEGATIVE = frozenset({Operator.NE, Operator.NOT_IN, Operator.NOT_CONTAINS})
+
+#: 시각이 아니라 달력의 날을 담는 필드. 시간대가 없다.
+_CALENDAR_FIELDS = frozenset({"due", "startdate"})
+
+_KEY = re.compile(r"(?:(.+)-)?([0-9]+)")
+
+
+def _split_key(raw: Any) -> tuple[str | None, int] | None:
+    """`ENG-12` → `("ENG", 12)`, `12` → `(None, 12)`. 키가 아니면 `None`."""
+    found = _KEY.fullmatch(str(raw).strip())
+    if found is None:
+        return None
+    project = found.group(1)
+    return (project.upper() if project else None, int(found.group(2)))
+
+
+def contains_pattern(text: Any) -> str:
+    """`~` 의 LIKE 패턴. 사용자가 친 `%`·`_` 는 **글자 그대로** 찾는다."""
+    escaped = str(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _negate(condition: ColumnElement[bool]) -> ColumnElement[bool]:
+    """참이 아닌 것 전부. **모름(NULL)을 거짓으로 접은 뒤에** 뒤집는다.
+
+    그대로 뒤집으면 `NOT NULL` 이 NULL 이라, 값이 없는 이슈가 조건에도 그
+    반대에도 안 나온다.
+    """
+    return not_(func.coalesce(condition, false()))
+
+
+def _out_of_range(span: Span | None) -> errors.IQLError:
+    at = span or Span(0, 1)
+    return errors.invalid_value(
+        "date", "다룰 수 있는 날짜 범위를 벗어났다", offset=at.offset, length=at.length
+    )
+
+
+def _mentions_archived(node: Node | None) -> bool:
+    match node:
+        case And(operands) | Or(operands):
+            return any(_mentions_archived(o) for o in operands)
+        case Not(operand):
+            return _mentions_archived(operand)
+        case Comparison() | EmptinessCheck():
+            return not node.field.is_custom and node.field.name == "archived"
+        case _:
+            return False
 
 
 @dataclass(slots=True)
@@ -221,6 +261,10 @@ class Compiler:
         conditions: list[ColumnElement[bool]] = []
         if query.where is not None:
             conditions.append(self._node(query.where))
+        if not _mentions_archived(query.where):
+            # 휴지통은 물어봐야 나온다. 기본으로 섞으면 치운 일이 목록·CSV·
+            # 리포트의 수에 들어가는데, 그 행에는 치웠다는 표시도 없다.
+            conditions.append(Issue.archived_at.is_(None))
 
         acl_filter = self._acl_filter(acl)
         conditions.append(acl_filter)
@@ -256,7 +300,7 @@ class Compiler:
             case Or(operands):
                 return or_(*(self._node(o) for o in operands))
             case Not(operand):
-                return not_(self._node(operand))
+                return _negate(self._node(operand))
             case Comparison():
                 return self._comparison(node)
             case EmptinessCheck():
@@ -328,20 +372,22 @@ class Compiler:
                     | (self._current_text(spec) == literal(value))
                 )
             else:
-                parts.append(
-                    self._history_exists(mapped, to_value=value, window=window)
-                    | (self._value_at(mapped, spec, window[0]) == literal(value))
-                )
+                start, end = window
+                held = self._held_at(mapped, spec, start, value)
+                if end is not None:
+                    # 창이 닫힌 뒤에 태어난 이슈는 그 창에서 아무 값도 아니었다.
+                    held = and_(held, Issue.created_at <= end)
+                parts.append(self._history_exists(mapped, to_value=value, window=window) | held)
         found = or_(*parts)
         if not node.negated:
             return found
-        # **`IS TRUE` 로 먼저 접는다.** `assignee` 는 NULL 일 수 있어서, 담당자가
+        # **모름을 거짓으로 접고 뒤집는다.** `assignee` 는 NULL 일 수 있어서, 담당자가
         # 한 번도 없었던 이슈에서는 `found` 가 거짓이 아니라 NULL 이다. SQL 의
         # 세 값 논리에서 `NOT NULL` 은 참이 아니라 NULL 이므로, `assignee WAS
         # NOT x` 가 **미배정 이슈를 통째로 숨겼다** — "x 를 거친 적 없는 일" 을
         # 찾는 질의가 제일 먼저 나와야 할 것을 빼놓았다. `sprint != x` 에서
-        # 백로그가 사라지던 것과 같은 함정이다(`_sprintish`).
-        return not_(found.is_(true()))
+        # 백로그가 사라지던 것과 같은 함정이다(`_apply`).
+        return _negate(found)
 
     def _history_changed(self, node: HistoryChanged) -> ColumnElement[bool]:
         """`field CHANGED [FROM x] [TO y]`.
@@ -375,17 +421,59 @@ class Compiler:
         if window is None or window.kind is WindowKind.ANY:
             return None
         start = None if window.start is None else self._instant(window.start)
-        end = None if window.end is None else self._instant(window.end)
-        if start is not None and end is not None and _as_instant(end) < _as_instant(start):
+        # `DURING (1일, 31일)` 은 31일을 **포함한다.** 날짜만 적은 끝을 그날 0시로
+        # 읽으면 마지막 하루가 통째로 빠진다. `BEFORE 1일` 은 그날이 오기 전이다.
+        end = (
+            None
+            if window.end is None
+            else self._instant(window.end, end_of_day=window.kind is WindowKind.DURING)
+        )
+        if start is not None and end is not None and end < start:
             span = window.span or Span(0, 1)
             raise errors.invalid_value(
                 "DURING", "끝이 시작보다 앞선다", offset=span.offset, length=span.length
             )
         return (start, end)
 
-    def _instant(self, value: Value) -> Any:
-        """창의 경계 값. 날짜 함수와 날짜 리터럴을 둘 다 받는다."""
-        return self._literal_value(_single(value), FieldRef(name="created"), FieldType.DATE)
+    def _instant(self, value: Value, *, end_of_day: bool = False) -> datetime:
+        """창의 경계 값. 날짜 함수와 날짜 리터럴을 둘 다 받는다.
+
+        언제나 tz 가 붙은 시각으로 낸다. `date` 와 `datetime` 을 섞어 두면 앞뒤를
+        견줄 때 `TypeError` 가 나고, 그건 400 이 아니라 500 이다.
+        """
+        item = _single(value)
+        found = self._literal_value(item, FieldRef(name="created"), FieldType.DATE)
+        if end_of_day and not isinstance(found, datetime):
+            found = datetime.combine(found, time.max)
+        return self._at(found, item.span)
+
+    def _at(self, value: date | datetime, span: Span | None) -> datetime:
+        """날짜·시각을 **그 사람의 시간대에서** 한 순간으로. 날짜는 그날 0시다."""
+        moment = value if isinstance(value, datetime) else datetime.combine(value, time.min)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=self._ctx.zone)
+        try:
+            return moment.astimezone(UTC)
+        except OverflowError as exc:
+            raise _out_of_range(span) from exc
+
+    def _date_operand(self, spec: FieldSpec, value: Any, span: Span | None) -> Any:
+        """날짜 조건의 오른쪽. 왼쪽 컬럼이 **시각**인지 **날짜**인지에 맞춘다.
+
+        마감일·시작일은 시간대가 없는 달력의 날이다. 시각과 그대로 견주면
+        Postgres 가 그날을 UTC 0시로 읽으므로, 뉴욕에서 `due >= startOfDay()`
+        가 오늘 마감을 뺀다. 그 사람의 벽시계로 옮겨 날짜끼리 견준다.
+        """
+        if spec.name not in _CALENDAR_FIELDS:
+            return literal(self._at(value, span), DateTime(timezone=True))
+        if not isinstance(value, datetime):
+            return literal(value, Date())
+        if value.tzinfo is not None:
+            try:
+                value = value.astimezone(self._ctx.zone).replace(tzinfo=None)
+            except OverflowError as exc:
+                raise _out_of_range(span) from exc
+        return literal(value, DateTime())
 
     def _history_exists(
         self,
@@ -404,7 +492,7 @@ class Compiler:
         item = element.c.value
         conditions: list[ColumnElement[bool]] = [
             IssueHistory.issue_id == Issue.id,
-            item.op("->>")(literal("field")) == literal(mapped.stored_as),
+            item.op("->>")(literal("field")).in_(mapped.names),
         ]
         if from_value is not None:
             conditions.append(item.op("->>")(literal("from")) == literal(from_value))
@@ -415,31 +503,35 @@ class Compiler:
             select(literal(1)).select_from(IssueHistory).join(element, true()).where(*conditions)
         )
 
-    def _value_at(self, mapped: HistorySpec, spec: FieldSpec, moment: Any) -> Any:
-        """그 시각에 이 필드가 갖고 있던 값.
+    def _held_at(self, mapped: HistorySpec, spec: FieldSpec, moment: Any, value: str | None) -> Any:
+        """그 시각에 이 필드가 그 값이었나. `moment` 가 없으면 **처음 값**을 본다.
 
         **그 뒤 첫 변경의 `from`** 이 답이다. 그 뒤로 아무 변경도 없었다면
         지금 값이 그때 값이다. 생성 시점 값은 따로 기록하지 않지만, 첫
         변경의 `from` 이 그것을 증언하므로 되짚을 수 있다.
+
+        **"변경이 없었다" 와 "`from` 이 비어 있다" 를 가른다.** 둘을 `COALESCE`
+        로 접으면, 어제까지 미배정이던 이슈의 지난달 담당자가 지금 담당자가 된다.
         """
-        if moment is None:
-            return self._current_text(spec)
         element = func.jsonb_array_elements(IssueHistory.changes).table_valued("value").alias("c")
         item = element.c.value
-        first_after = (
+        after = (
             select(item.op("->>")(literal("from")))
             .select_from(IssueHistory)
             .join(element, true())
             .where(
                 IssueHistory.issue_id == Issue.id,
-                item.op("->>")(literal("field")) == literal(mapped.stored_as),
-                IssueHistory.created_at >= moment,
+                item.op("->>")(literal("field")).in_(mapped.names),
             )
-            .order_by(IssueHistory.created_at)
-            .limit(1)
-            .scalar_subquery()
         )
-        return func.coalesce(first_after, self._current_text(spec))
+        if moment is not None:
+            after = after.where(IssueHistory.created_at >= moment)
+        # 한 트랜잭션에서 난 변경은 시각이 같다. id(UUIDv7)로 마저 줄 세운다.
+        first = after.order_by(IssueHistory.created_at, IssueHistory.id).limit(1).scalar_subquery()
+        return case(
+            (exists(after), first == literal(value)),
+            else_=self._current_text(spec) == literal(value),
+        )
 
     def _current_text(self, spec: FieldSpec) -> Any:
         """지금 값을 이력에 적힌 것과 **같은 모양(텍스트)** 으로."""
@@ -476,20 +568,69 @@ class Compiler:
             case "statuscategory":
                 self._joins.append("status")
                 return self._apply(WorkflowState.category, node, values, lower=True)
+            case "key":
+                return self._key(Issue.project_id, Issue.key_seq, node, values)
             case "parent":
                 self._joins.append("parent")
-                return self._apply(_PARENT.key_seq, node, values)
+                return self._key(_PARENT.project_id, _PARENT.key_seq, node, values)
             case "sprint":
                 self._joins.append("sprint")
-                return self._sprintish(Sprint.name, node, values)
+                return self._apply(Sprint.name, node, values, nullable=True)
             case "sprintstate":
                 self._joins.append("sprint")
-                return self._sprintish(Sprint.state, node, values, lower=True)
+                return self._apply(Sprint.state, node, values, lower=True, nullable=True)
             case "archived":
-                wanted = bool(values[0])
+                wanted = bool(values[0]) is (node.operator is Operator.EQ)
                 return Issue.archived_at.is_not(None) if wanted else Issue.archived_at.is_(None)
             case _:
-                return self._apply(_column(spec.name), node, values)
+                return self._apply(_column(spec.name), node, values, nullable=spec.nullable)
+
+    def _key(
+        self,
+        project_id: SQLColumnExpression[Any],
+        key_seq: SQLColumnExpression[Any],
+        node: Comparison,
+        values: list[Any],
+    ) -> ColumnElement[bool]:
+        """이슈 키. 순번(`12`)과 사람이 보는 키(`ENG-12`)를 둘 다 받는다."""
+        span = node.value.span or node.field.span or Span(0, 1)
+        matches: list[ColumnElement[bool]] = []
+        for raw in values:
+            parsed = _split_key(raw)
+            if parsed is None:
+                raise errors.invalid_value(
+                    node.field.label(),
+                    "이슈 키(PROJ-123)나 순번이어야 한다",
+                    offset=span.offset,
+                    length=span.length,
+                )
+            project, number = parsed
+            if number > MAX_KEY_SEQ:
+                # 있을 수 없는 번호다. 그대로 보내면 드라이버가 500 으로 거절한다.
+                matches.append(false())
+            elif project is None:
+                matches.append(key_seq == number)
+            else:
+                matches.append(
+                    and_(
+                        project_id == self._project_id(project, node.field.label(), span),
+                        key_seq == number,
+                    )
+                )
+        found = or_(*matches)
+        return found if node.operator in (Operator.EQ, Operator.IN) else _negate(found)
+
+    def _project_id(self, key: str, label: str, span: Span) -> UUID:
+        found = self._project_ids.get(key)
+        if found is None:
+            raise errors.invalid_value(
+                label,
+                f"프로젝트 {key!r} 를 찾을 수 없다",
+                offset=span.offset,
+                length=span.length,
+                project=key,
+            )
+        return found
 
     def _project(self, node: Comparison, values: list[Any]) -> ColumnElement[bool]:
         """프로젝트 키를 미리 해석해 둔 id 로 바꾼다.
@@ -497,20 +638,8 @@ class Compiler:
         조인하지 않으므로 issue 의 project 인덱스를 그대로 탄다. 없는 키는
         빈 결과가 아니라 오류다 — 오타를 조용히 삼키면 "왜 결과가 없지"가 된다.
         """
-        resolved: list[UUID] = []
-        for raw in values:
-            key = str(raw).upper()
-            found = self._project_ids.get(key)
-            if found is None:
-                span = node.value.span or node.field.span or Span(0, 1)
-                raise errors.invalid_value(
-                    "project",
-                    f"프로젝트 {key!r} 를 찾을 수 없다",
-                    offset=span.offset,
-                    length=span.length,
-                    project=key,
-                )
-            resolved.append(found)
+        span = node.value.span or node.field.span or Span(0, 1)
+        resolved = [self._project_id(str(raw).upper(), "project", span) for raw in values]
 
         match node.operator:
             case Operator.EQ | Operator.IN:
@@ -522,12 +651,14 @@ class Compiler:
         """커스텀 필드는 JSONB 조회다.
 
         동등 비교는 JSONB 끼리 한다 — GIN 인덱스를 타고, 값이 문자열인지
-        숫자인지에 따라 결과가 달라지지 않는다. 텍스트 매칭(~)만 `#>> '{}'`
+        숫자인지에 따라 결과가 달라지지 않는다. `=` 가 아니라 **`@>`** 인 이유는
+        다중 선택이 배열이기 때문이다: `= "a"` 는 라벨처럼 "a 를 골랐나" 를
+        묻는데, 배열과 스칼라를 `=` 로 견주면 절대 안 맞는다. 텍스트 매칭(~)만 `#>> '{}'`
         로 스칼라를 뽑아 쓴다. `astext` 는 인덱스 접근 결과에만 있으므로
         컬럼 전체에는 쓸 수 없다.
         """
         key = node.field.custom_key or ""
-        values = [self._literal_value(v, node.field, FieldType.TEXT) for v in _flatten(node.value)]
+        values = [self._custom_value(v) for v in _flatten(node.value)]
 
         def base() -> Select[Any]:
             return select(IssueFieldValue.issue_id).where(
@@ -536,23 +667,20 @@ class Compiler:
 
         as_text = IssueFieldValue.value.op("#>>")(literal("{}"))
 
+        def holds() -> ColumnElement[bool]:
+            return or_(
+                *(IssueFieldValue.value.op("@>", is_comparison=True)(_as_jsonb(v)) for v in values)
+            )
+
         match node.operator:
-            case Operator.EQ:
-                return exists(base().where(IssueFieldValue.value == _as_jsonb(values[0])))
-            case Operator.NE:
-                return not_(exists(base().where(IssueFieldValue.value == _as_jsonb(values[0]))))
-            case Operator.IN:
-                return exists(
-                    base().where(IssueFieldValue.value.in_([_as_jsonb(v) for v in values]))
-                )
-            case Operator.NOT_IN:
-                return not_(
-                    exists(base().where(IssueFieldValue.value.in_([_as_jsonb(v) for v in values])))
-                )
+            case Operator.EQ | Operator.IN:
+                return exists(base().where(holds()))
+            case Operator.NE | Operator.NOT_IN:
+                return not_(exists(base().where(holds())))
             case Operator.CONTAINS:
-                return exists(base().where(as_text.ilike(f"%{values[0]}%")))
+                return exists(base().where(as_text.ilike(contains_pattern(values[0]))))
             case Operator.NOT_CONTAINS:
-                return not_(exists(base().where(as_text.ilike(f"%{values[0]}%"))))
+                return not_(exists(base().where(as_text.ilike(contains_pattern(values[0])))))
             case _:
                 span = node.operator_span or node.field.span or Span(0, 1)
                 raise errors.operator_not_allowed(
@@ -609,32 +737,11 @@ class Compiler:
             case Operator.NE | Operator.NOT_IN:
                 return not_(exists(base.where(IssueLabel.label.in_(texts))))
             case Operator.CONTAINS:
-                return exists(base.where(IssueLabel.label.ilike(f"%{texts[0]}%")))
+                return exists(base.where(IssueLabel.label.ilike(contains_pattern(texts[0]))))
             case _:
-                return not_(exists(base.where(IssueLabel.label.ilike(f"%{texts[0]}%"))))
+                return not_(exists(base.where(IssueLabel.label.ilike(contains_pattern(texts[0])))))
 
     # ── 값 ──────────────────────────────────────────────────────
-
-    def _sprintish(
-        self,
-        column: SQLColumnExpression[Any],
-        node: Comparison,
-        values: list[Any],
-        *,
-        lower: bool = False,
-    ) -> ColumnElement[bool]:
-        """스프린트 비교. **부정에는 백로그를 포함한다.**
-
-        바깥 조인만으로는 부족하다: SQL 의 세 값 논리에서 `NULL != 'x'` 는
-        참이 아니라 NULL 이므로, 스프린트가 없는 이슈가 통째로 빠진다. 그러면
-        `sprint != "이번 주"` 가 "다른 스프린트에 있는 것" 만 뜻하게 되는데,
-        사람이 기대하는 것은 "그게 아닌 것 전부" 다 — 백로그가 제일 먼저
-        떠오르는 답이다. 시험이 이걸 잡았다.
-        """
-        base = self._apply(column, node, values, lower=lower)
-        if node.operator in (Operator.NE, Operator.NOT_IN):
-            return or_(base, Issue.sprint_id.is_(None))
-        return base
 
     def _apply(
         self,
@@ -644,6 +751,28 @@ class Compiler:
         *,
         upper: bool = False,
         lower: bool = False,
+        nullable: bool = False,
+    ) -> ColumnElement[bool]:
+        """컬럼 비교. **부정에는 값이 없는 것도 포함한다**(`nullable`).
+
+        SQL 의 세 값 논리에서 `NULL != 'x'` 는 참이 아니라 NULL 이므로, 그대로
+        두면 `assignee != x` 가 미배정 이슈를, `sprint != "이번 주"` 가 백로그를
+        통째로 숨긴다. 사람이 기대하는 것은 "그게 아닌 것 전부" 이고, 값이 없는
+        것이 제일 먼저 떠오르는 답이다.
+        """
+        found = self._compare(column, node, values, upper=upper, lower=lower)
+        if nullable and node.operator in _NEGATIVE:
+            return or_(found, column.is_(None))
+        return found
+
+    @staticmethod
+    def _compare(
+        column: SQLColumnExpression[Any],
+        node: Comparison,
+        values: list[Any],
+        *,
+        upper: bool,
+        lower: bool,
     ) -> ColumnElement[bool]:
         prepared = [
             v.upper()
@@ -671,9 +800,9 @@ class Compiler:
             case Operator.NOT_IN:
                 return column.not_in(prepared)
             case Operator.CONTAINS:
-                return column.ilike(f"%{prepared[0]}%")
+                return column.ilike(contains_pattern(prepared[0]))
             case Operator.NOT_CONTAINS:
-                return not_(column.ilike(f"%{prepared[0]}%"))
+                return not_(column.ilike(contains_pattern(prepared[0])))
 
     def _values(self, spec: FieldSpec, node: Comparison) -> list[Any]:
         raw = _flatten(node.value)
@@ -691,7 +820,30 @@ class Compiler:
             raise errors.invalid_value(
                 spec.name, "값이 하나여야 한다", offset=span.offset, length=span.length
             )
-        return [self._literal_value(v, node.field, spec.type) for v in raw]
+        return [self._operand(spec, v, node.field) for v in raw]
+
+    def _operand(self, spec: FieldSpec, item: Literal | FunctionCall, ref: FieldRef) -> Any:
+        """컬럼과 견줄 수 있는 값. 컬럼의 폭에 맞춘 바인딩까지 정한다."""
+        value = self._literal_value(item, ref, spec.type)
+        match spec.type:
+            case FieldType.NUMBER:
+                # 컬럼 타입(smallint 등)으로 묶으면 `priority = 99999999999` 가
+                # "없음" 이 아니라 드라이버 오류(500)가 된다.
+                return literal(Decimal(str(value)), Numeric())
+            case FieldType.DATE:
+                return self._date_operand(spec, value, item.span)
+            case _:
+                return value
+
+    def _custom_value(self, item: Literal | FunctionCall) -> Any:
+        """커스텀 필드 값은 JSON 그대로 비교한다. 사용자 필드는 id 문자열이다.
+
+        날짜 함수는 받지 않는다 — 날짜 필드에 적힌 것은 날짜 글자라 시각과
+        같을 수 없고, 그대로 두면 JSON 으로 못 옮겨 500 이 된다.
+        """
+        if isinstance(item, FunctionCall):
+            return str(self._call(item, FieldType.USER))
+        return item.value
 
     def _literal_value(
         self, value: Literal | FunctionCall, ref: FieldRef, expected: FieldType
@@ -709,7 +861,8 @@ class Compiler:
                     raise errors.invalid_value(
                         ref.label(), "숫자여야 한다", offset=span.offset, length=span.length
                     )
-                return raw
+                # 이력은 글자로 견준다. `3.0` 이 `"3"` 과 달라 보이면 안 된다.
+                return int(raw) if isinstance(raw, float) and raw.is_integer() else raw
             case FieldType.DATE:
                 parsed = coerce_date(raw)
                 if parsed is None:
@@ -741,7 +894,8 @@ class Compiler:
                     ref.label(), "true/false 여야 한다", offset=span.offset, length=span.length
                 )
             case _:
-                return raw
+                # 따옴표 없이 적은 `status = 5` 도 이름이 "5" 인 상태를 묻는 말이다.
+                return str(raw).lower() if isinstance(raw, bool) else str(raw)
 
     def _call(self, call: FunctionCall, expected: FieldType) -> Any:
         span = call.span or Span(0, 1)
@@ -758,13 +912,22 @@ class Compiler:
                 offset=span.offset,
                 length=span.length,
             )
-        if spec.returns is not expected and expected is not FieldType.TEXT:
+        if spec.returns is not expected:
             raise errors.invalid_value(
                 spec.name,
                 f"{spec.returns} 를 돌려주므로 {expected} 필드에 쓸 수 없다",
                 offset=span.offset,
                 length=span.length,
             )
+        for arg in call.args:
+            if not is_offset(arg.value):
+                at = arg.span or span
+                raise errors.invalid_value(
+                    spec.name,
+                    f"인자는 ±{MAX_OFFSET} 안의 정수여야 한다",
+                    offset=at.offset,
+                    length=at.length,
+                )
         return spec.evaluate(self._ctx, [a.value for a in call.args])
 
     # ── 정렬 ────────────────────────────────────────────────────
@@ -890,6 +1053,11 @@ def project_keys_in(query: Query) -> set[str]:
                 for item in _flatten(node.value):
                     if isinstance(item, Literal):
                         keys.add(str(item.value).upper())
+            case Comparison() if not node.field.is_custom and node.field.name in ("key", "parent"):
+                for item in _flatten(node.value):
+                    parsed = _split_key(item.value) if isinstance(item, Literal) else None
+                    if parsed is not None and parsed[0] is not None:
+                        keys.add(parsed[0])
             case _:
                 return
 

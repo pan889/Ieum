@@ -14,6 +14,7 @@ from ieum.core.permissions import Acl
 from ieum.modules.issues.models import (
     FieldDefinition,
     Issue,
+    IssueCategory,
     IssueComment,
     IssueFieldValue,
     IssueHistory,
@@ -32,6 +33,13 @@ from ieum.modules.issues.visibility import visible_issues
 #: 소스의 깊이를 그대로 옮기므로 넉넉히 둔다. 이 값은 순환이 섞였을 때
 #: 질의가 끝나게 하는 울타리이지 트리 깊이 규칙이 아니다.
 MAX_ANCESTOR_DEPTH = 100
+
+#: `issue.key_seq` 가 담는 가장 큰 값 (int4).
+MAX_KEY_SEQ = 2**31 - 1
+
+#: 이슈 트리를 줄 세우는 advisory lock 의 첫 키. 둘째 키가 프로젝트다.
+#: 위키(`WIKI`)·메일(`MAIL`)의 것과 겹치지 않게 골랐다.
+_TREE_LOCK = 0x4953_5355  # "ISSU"
 
 
 class WorkflowRepository:
@@ -263,7 +271,62 @@ class IssueRepository:
     async def get(self, issue_id: UUID) -> Issue | None:
         return await self._s.get(Issue, issue_id)
 
+    async def lock_tree(self, project_id: UUID) -> None:
+        """이 프로젝트의 부모-자식과 진행률을 바꾸는 일을 **한 번에 하나씩** 한다.
+
+        순환 검사와 롤업은 고치는 이슈 하나가 아니라 조상 사슬과 형제 전부를
+        믿는다. 행만 잠그면 A→B 와 B→A 가 서로를 못 본 채 둘 다 통과한다.
+
+        **행 잠금보다 먼저 잡는다.** 부르는 쪽이 모두 이 순서를 지키고, 여러
+        이슈를 함께 쓰는 경로도 이것부터 잡으므로 서로를 기다리는 고리가 안
+        생긴다. 트랜잭션이 끝나면 풀린다.
+        """
+        await self._s.execute(
+            select(func.pg_advisory_xact_lock(_TREE_LOCK, func.hashtext(str(project_id))))
+        )
+
+    async def lock(self, issue_id: UUID) -> Issue | None:
+        """이슈를 잠그고 **지금 값으로 다시 읽는다.**
+
+        잠금을 기다리는 동안 남이 고친 것이 읽은 값에 안 보이면, 버전을 견줘도
+        옛 버전끼리 맞아떨어진다. 아직 안 민 변경이 덮이지 않게 먼저 민다.
+
+        `FOR NO KEY UPDATE` 다 — 이 이슈를 가리키는 코멘트·작업 로그가 달리는
+        것까지 막을 이유는 없다.
+        """
+        await self._s.flush()
+        stmt = (
+            select(Issue)
+            .where(Issue.id == issue_id)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
+        return (await self._s.execute(stmt)).scalar_one_or_none()
+
+    async def lock_many(self, issue_ids: Sequence[UUID]) -> None:
+        """여러 이슈를 한 트랜잭션에서 고치기 전에. 언제나 **같은 순서로** 잡는다.
+
+        고른 순서대로 하나씩 잡으면, 겹치는 이슈를 다른 순서로 고른 두 일괄
+        편집이 서로를 기다리다 한쪽이 500 으로 죽는다.
+        """
+        projects = (
+            await self._s.execute(
+                select(Issue.project_id).where(Issue.id.in_(issue_ids)).distinct()
+            )
+        ).scalars()
+        for project_id in sorted(projects):
+            await self.lock_tree(project_id)
+        await self._s.execute(
+            select(Issue.id)
+            .where(Issue.id.in_(issue_ids))
+            .order_by(Issue.id)
+            .with_for_update(key_share=True)
+        )
+
     async def get_by_key_seq(self, project_id: UUID, key_seq: int) -> Issue | None:
+        if key_seq > MAX_KEY_SEQ:
+            # 있을 수 없는 번호다. 그대로 보내면 드라이버가 거절하고 500 이 된다.
+            return None
         stmt = select(Issue).where(Issue.project_id == project_id).where(Issue.key_seq == key_seq)
         return (await self._s.execute(stmt)).scalar_one_or_none()
 
@@ -303,6 +366,27 @@ class IssueRepository:
         )
         rows = (await self._s.execute(select(base.c.id).order_by(base.c.depth))).scalars().all()
         return list(dict.fromkeys(rows))
+
+    async def category_in(self, project_id: UUID, category_id: UUID) -> bool:
+        stmt = select(IssueCategory.id).where(
+            IssueCategory.id == category_id, IssueCategory.project_id == project_id
+        )
+        return (await self._s.execute(stmt)).first() is not None
+
+    async def subtree_height(self, issue_id: UUID) -> int:
+        """자신을 1 로 세어 아래로 몇 단인가. 휴지통의 것은 세지 않는다."""
+        tree = (
+            select(Issue.id, literal(1).label("depth"))
+            .where(Issue.id == issue_id)
+            .cte("issue_subtree", recursive=True)
+        )
+        child = Issue.__table__.alias("c")
+        tree = tree.union_all(
+            select(child.c.id, (tree.c.depth + 1).label("depth"))
+            .join(tree, child.c.parent_id == tree.c.id)
+            .where(child.c.archived_at.is_(None), tree.c.depth < MAX_ANCESTOR_DEPTH)
+        )
+        return int((await self._s.execute(select(func.max(tree.c.depth)))).scalar_one() or 1)
 
     async def list_page(
         self,

@@ -43,6 +43,8 @@ from ieum.modules.issues.models import (
     SprintSnapshot,
     WorkflowState,
 )
+from ieum.modules.issues.repository import IssueRepository
+from ieum.modules.issues.visibility import visible_issues
 from ieum.modules.org import contracts as org
 
 log = get_logger(__name__)
@@ -129,7 +131,10 @@ class SprintService:
             .scalars()
             .all()
         )
-        return [SprintView(sprint=row, totals=await self._totals(row.id)) for row in rows]
+        totals = await totals_for(
+            self._s, [row.id for row in rows], principal_ids=actor.principal_ids
+        )
+        return [SprintView(sprint=row, totals=totals[row.id]) for row in rows]
 
     async def list_mine(self, actor: Actor, *, limit: int = MAX_ACTIVE) -> list[ActiveSprint]:
         """지금 도는 스프린트 중 **내 일이 들어 있는 것.**
@@ -162,6 +167,7 @@ class SprintService:
                 Issue.sprint_id == Sprint.id,
                 Issue.assignee_id == actor.user_id,
                 Issue.archived_at.is_(None),
+                visible_issues(actor.principal_ids),
             )
             .exists()
         )
@@ -189,7 +195,9 @@ class SprintService:
             # 화면이 통째로 안 뜨는 것보다 한 줄이 없는 편이 낫다.
             if row.project_id in projects and not projects[row.project_id].is_archived
         ]
-        totals = await totals_for(self._s, [row.id for row in live])
+        totals = await totals_for(
+            self._s, [row.id for row in live], principal_ids=actor.principal_ids
+        )
         return [
             ActiveSprint(
                 view=SprintView(sprint=row, totals=totals[row.id]),
@@ -345,6 +353,10 @@ class SprintService:
         것이지 넘어간 것이 아니다.
         """
         row = await self._require_sprint(actor, sprint_id, perms.SPRINT_MANAGE)
+        # 이슈 여럿을 함께 고친다. 부모·진행률을 고치는 쪽과 같은 자물쇠를 먼저
+        # 잡아야 행을 엇갈려 기다리지 않는다. 기다리는 동안 남이 닫았을 수
+        # 있으니 상태는 그 뒤에 본다.
+        await self._lock_tree(row.project_id, row)
         if row.state != "active":
             raise ConflictError("도는 스프린트가 아니다.", code="issues.sprint_not_active")
         if move_to is None and not to_backlog:
@@ -405,11 +417,10 @@ class SprintService:
             target = await self._s.get(Sprint, sprint_id)
             if target is None or target.project_id != project_id:
                 raise NotFoundError("스프린트를 찾을 수 없다.")
-            if target.state == "closed":
-                raise ValidationError(
-                    "닫힌 스프린트에는 넣을 수 없다.", code="issues.sprint_closed"
-                )
-
+        # `close` 와 같은 이유로 트리 자물쇠를 먼저 잡는다.
+        await self._lock_tree(project_id, target)
+        if target is not None and target.state == "closed":
+            raise ValidationError("닫힌 스프린트에는 넣을 수 없다.", code="issues.sprint_closed")
         rows = list(
             (
                 await self._s.execute(
@@ -449,6 +460,12 @@ class SprintService:
 
     # ── 내부 ────────────────────────────────────────────────────
 
+    async def _lock_tree(self, project_id: UUID, sprint: Sprint | None) -> None:
+        await self._s.flush()
+        await IssueRepository(self._s).lock_tree(project_id)
+        if sprint is not None:
+            await self._s.refresh(sprint)
+
     async def _move_unfinished(self, sprint_id: UUID, target_id: UUID | None) -> int:
         """안 끝난 것을 옮긴다. **아카이브된 것은 두고 간다.**
 
@@ -476,9 +493,6 @@ class SprintService:
             issue.sprint_id = target_id
         await self._s.flush()
         return len(rows)
-
-    async def _totals(self, sprint_id: UUID) -> SprintTotals:
-        return await totals_of(self._s, sprint_id)
 
     async def _name_taken(
         self, project_id: UUID, name: str, *, exclude: UUID | None = None
@@ -512,18 +526,29 @@ class SprintService:
 # 서비스 밖에 둔다. 워커가 부르는데, 워커에는 액터가 없다.
 
 
-async def totals_of(session: AsyncSession, sprint_id: UUID) -> SprintTotals:
+async def totals_of(
+    session: AsyncSession, sprint_id: UUID, *, principal_ids: frozenset[UUID] = frozenset()
+) -> SprintTotals:
     """지금 이 스프린트에 들어 있는 양.
 
     추정이 없는 이슈는 0 분으로 센다. `NULL` 을 빼면 "추정 안 한 이슈가 많은
     스프린트" 가 실제보다 가벼워 보이는데, 그건 개수 축이 말해 준다.
     """
-    found = await totals_for(session, [sprint_id])
+    found = await totals_for(session, [sprint_id], principal_ids=principal_ids)
     return found[sprint_id]
 
 
-async def totals_for(session: AsyncSession, sprint_ids: Sequence[UUID]) -> dict[UUID, SprintTotals]:
+async def totals_for(
+    session: AsyncSession,
+    sprint_ids: Sequence[UUID],
+    *,
+    principal_ids: frozenset[UUID] = frozenset(),
+) -> dict[UUID, SprintTotals]:
     """여러 스프린트의 양을 한 번에.
+
+    보안 레벨이 걸린 이슈는 `principal_ids` 가 볼 수 있는 것만 센다. **안 주면
+    제한된 이슈를 하나도 안 센다** — 번다운의 점은 보는 사람이 정해지기 전에
+    찍히므로, 누구에게나 보여도 되는 수만 담아야 한다.
 
     **세는 규칙이 한 곳에만 있어야 한다.** 한 개짜리와 여러 개짜리가 각자
     질의를 들면 언젠가 한쪽만 고쳐지고, 그때 목록의 숫자와 상세의 숫자가
@@ -555,7 +580,11 @@ async def totals_for(session: AsyncSession, sprint_ids: Sequence[UUID]) -> dict[
             )
             .select_from(Issue)
             .join(WorkflowState, WorkflowState.id == Issue.state_id)
-            .where(Issue.sprint_id.in_(unique), Issue.archived_at.is_(None))
+            .where(
+                Issue.sprint_id.in_(unique),
+                Issue.archived_at.is_(None),
+                visible_issues(principal_ids),
+            )
             .group_by(Issue.sprint_id)
         )
     ).all()

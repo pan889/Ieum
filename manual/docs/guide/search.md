@@ -59,13 +59,19 @@ project = ENG AND status IN ("진행 중", "검토")
 | 스프린트 | `sprint` `sprintState` (`future`/`active`/`closed`) |
 | 커스텀 | `cf["필드키"]` |
 
+`key` 와 `parent` 는 `ENG-12` 처럼 보이는 그대로 적습니다. 휴지통의 이슈는
+`archived` 를 적어야 나옵니다(`archived = true`). `!=`·`NOT IN`·`!~` 에는 **값이
+비어 있는 것도 들어갑니다** — `assignee != currentUser()` 에 미배정 이슈가
+나옵니다. 빼려면 `AND assignee IS NOT EMPTY` 를 붙입니다.
+
 ### 함수
 
 `currentUser()` · `now()` · `startOfDay(±n)` · `endOfDay(±n)` ·
 `startOfWeek(±n)` · `endOfWeek(±n)` · `startOfMonth(±n)` · `endOfMonth(±n)`
 
 `endOfWeek(-1)` 은 지난주 끝입니다. 날짜를 손으로 적지 않으면 저장 필터가
-계속 맞습니다.
+계속 맞습니다. 하루가 시작하고 끝나는 때는 계정에 저장된 시간대를
+따르고, 따로 정하지 않은 계정은 UTC 입니다.
 
 ### 이력으로 찾기
 
@@ -78,7 +84,8 @@ assignee CHANGED TO currentUser() AFTER startOfDay(-7)
 "이번 달 중 한때 이 상태였던 것", "최근 7일 안에 상태가 바뀐 것", "최근 7일
 안에 나에게 넘어온 것" 입니다. `CHANGED` 에는 `FROM 값`·`TO 값` 을 붙여 어디서
 어디로 바뀌었는지까지 좁힐 수 있고, 시간 창은
-`DURING (시작, 끝)`·`AFTER`·`BEFORE` 에 날짜나 날짜 함수를 씁니다.
+`DURING (시작, 끝)`·`AFTER`·`BEFORE` 에 날짜나 날짜 함수를 씁니다. `DURING` 은
+끝에 적은 날까지 들어가고, `BEFORE` 는 적은 날이 되기 전까지입니다.
 이력으로 물을 수 있는 필드는 `status`·`assignee`·`reporter`·`priority`
 입니다 — 이력에 이름이 남지 않는 필드를 열어 두면 조건이 오류 없이 0건만
 내기 때문입니다.

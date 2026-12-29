@@ -33,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ieum.core.context import Actor
 from ieum.core.exceptions import NotFoundError, ValidationError
 from ieum.core.permissions import PermissionService, Scope
+from ieum.core.time import utcnow, zone_or_utc
 from ieum.modules.issues import permissions as perms
 from ieum.modules.issues.iql.parser import parse
 from ieum.modules.issues.models import Issue, Sprint
@@ -132,10 +133,12 @@ class CalendarService:
             actor, scope_iql, limit=MAX_ENTRIES, extra_where=_overlaps(starts_on, ends_on)
         )
         # **놓을 수 없는 것을 센다.** 같은 질의에 날짜 조건만 뒤집어 센다.
-        undated, _ = await search.scan(actor, scope_iql, limit=MAX_ENTRIES, extra_where=_undated())
+        undated = await search.count(actor, scope_iql, extra_where=_undated())
 
         issues = IssueService(self._s, self._perms)
-        now = today or _utctoday()
+        # 지났는지는 **보는 사람의** 오늘로 본다. UTC 로 보면 서울에서는 아침 9시까지
+        # 어제 마감인 일이 아직 안 늦은 것으로 뜬다.
+        now = today or utcnow().astimezone(zone_or_utc(actor.timezone)).date()
         entries: list[CalendarEntry] = []
         for row in rows:
             span = span_of(row.start_date, row.due_date)
@@ -165,7 +168,7 @@ class CalendarService:
             ends_on=ends_on,
             entries=entries,
             sprints=await self._sprints(project_id, starts_on, ends_on),
-            undated=len(undated),
+            undated=undated,
             truncated=truncated,
         )
 
@@ -261,12 +264,6 @@ def _overlaps(starts_on: date, ends_on: date) -> ColumnElement[bool]:
 def _undated() -> ColumnElement[bool]:
     """날짜가 하나도 없는 이슈. 놓을 수 없으므로 세기만 한다."""
     return and_(Issue.start_date.is_(None), Issue.due_date.is_(None))
-
-
-def _utctoday() -> date:
-    from ieum.core.time import utcnow
-
-    return utcnow().date()
 
 
 def _check_window(starts_on: date, ends_on: date) -> None:

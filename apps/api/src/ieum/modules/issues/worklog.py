@@ -10,7 +10,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 from uuid import UUID
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,7 +18,7 @@ from ieum.core.context import Actor
 from ieum.core.exceptions import NotFoundError, PermissionDeniedError, ValidationError
 from ieum.core.markdown import normalize as normalize_markdown
 from ieum.core.permissions import PermissionService, Scope
-from ieum.core.time import utcnow
+from ieum.core.time import utcnow, zone_or_utc
 from ieum.modules.issues import permissions as perms
 from ieum.modules.issues.models import Issue, Worklog
 
@@ -207,11 +206,7 @@ def _today_for(actor: Actor) -> date:
     당하고, 기본값도 어제가 된다. 모르는 시간대는 UTC 로 본다 — 이름이 틀렸다고
     기록을 못 하게 하는 쪽이 더 나쁘다.
     """
-    try:
-        zone = ZoneInfo(actor.timezone or "UTC")
-    except (ZoneInfoNotFoundError, ValueError):
-        zone = ZoneInfo("UTC")
-    return utcnow().astimezone(zone).date()
+    return utcnow().astimezone(zone_or_utc(actor.timezone)).date()
 
 
 def _validate_date(value: date | None, *, today: date) -> date:

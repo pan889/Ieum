@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 from typing import Any
 
@@ -594,3 +595,121 @@ class TestSprintRoutes:
             "total_issues",
             "total_minutes",
         }
+
+
+async def _issue(
+    client: httpx.AsyncClient, headers: dict[str, str], project: dict[str, Any], **over: Any
+) -> dict[str, Any]:
+    r = await client.post(
+        f"{BASE}/issues",
+        json={"project_id": project["id"], "summary": "일감", **over},
+        headers=headers,
+    )
+    assert r.status_code == 201, r.text
+    return dict(r.json())
+
+
+class TestTwoPeopleAtOnce:
+    """**요청 둘이 정말로 겹치는** 자리. 하나씩 부르면 전부 통과한다.
+
+    한 번으로는 우연히 안 겹칠 수 있어 여러 번 돌린다.
+    """
+
+    ROUNDS = 8
+
+    async def _patch(
+        self, client: httpx.AsyncClient, headers: dict[str, str], issue_id: str, **changes: Any
+    ) -> httpx.Response:
+        return await client.patch(
+            f"{BASE}/issues/{issue_id}", json={"changes": changes}, headers=headers
+        )
+
+    async def _get(
+        self, client: httpx.AsyncClient, headers: dict[str, str], issue_id: str
+    ) -> dict[str, Any]:
+        return dict((await client.get(f"{BASE}/issues/{issue_id}", headers=headers)).json())
+
+    async def test_one_version_accepts_one_edit(self, app_client: httpx.AsyncClient) -> None:
+        """둘 다 200 이면 한 사람의 수정이 말없이 사라진 것이다."""
+        headers = await _auth(app_client)
+        project = await _project(app_client, headers)
+        for _ in range(self.ROUNDS):
+            issue = await _issue(app_client, headers, project)
+            guarded = {**headers, "If-Match": str(issue["version"])}
+            answers = await asyncio.gather(
+                *[
+                    self._patch(app_client, guarded, issue["id"], summary=text)
+                    for text in ("하나", "둘")
+                ]
+            )
+            assert sorted(r.status_code for r in answers) == [200, 409]
+
+    async def test_two_moves_cannot_make_a_loop(self, app_client: httpx.AsyncClient) -> None:
+        headers = await _auth(app_client)
+        project = await _project(app_client, headers)
+        for _ in range(self.ROUNDS):
+            a = await _issue(app_client, headers, project)
+            b = await _issue(app_client, headers, project)
+            answers = await asyncio.gather(
+                self._patch(app_client, headers, a["id"], parent_id=b["id"]),
+                self._patch(app_client, headers, b["id"], parent_id=a["id"]),
+            )
+            assert sorted(r.status_code for r in answers) == [200, 422]
+
+    async def test_siblings_finishing_together_finish_the_parent(
+        self, app_client: httpx.AsyncClient
+    ) -> None:
+        """각자 상대의 옛 값을 보고 더하면 부모가 50% 에 영영 멈춘다."""
+        headers = await _auth(app_client)
+        project = await _project(app_client, headers)
+        for _ in range(self.ROUNDS):
+            top = await _issue(app_client, headers, project)
+            parent = await _issue(app_client, headers, project, parent_id=top["id"])
+            kids = [
+                await _issue(app_client, headers, project, parent_id=parent["id"]) for _ in range(2)
+            ]
+            answers = await asyncio.gather(
+                *[self._patch(app_client, headers, kid["id"], progress=100) for kid in kids]
+            )
+            assert [r.status_code for r in answers] == [200, 200]
+            for issue in (parent, top):
+                assert (await self._get(app_client, headers, issue["id"]))["progress"] == 100
+
+    async def test_everything_at_once_does_not_deadlock(
+        self, app_client: httpx.AsyncClient
+    ) -> None:
+        """트리·단건·일괄 편집이 같은 이슈를 다른 순서로 잡는다."""
+        headers = await _auth(app_client)
+        project = await _project(app_client, headers)
+        parent = await _issue(app_client, headers, project)
+        kids = [
+            (await _issue(app_client, headers, project, parent_id=parent["id"]))["id"]
+            for _ in range(4)
+        ]
+        everyone = [parent["id"], *kids]
+
+        async def bulk(ids: list[str], priority: int) -> httpx.Response:
+            return await app_client.post(
+                f"{BASE}/issues/bulk",
+                json={"issue_ids": ids, "changes": {"priority": priority}},
+                headers=headers,
+            )
+
+        for turn in range(self.ROUNDS):
+            answers = await asyncio.gather(
+                bulk(everyone, 1 + turn % 5),
+                bulk(everyone[::-1], 1 + (turn + 1) % 5),
+                self._patch(app_client, headers, kids[0], progress=turn),
+                self._patch(app_client, headers, kids[3], estimate_minutes=turn + 1),
+                self._patch(app_client, headers, parent["id"], summary=f"부모 {turn}"),
+            )
+            assert [r.status_code for r in answers] == [200] * 5, [r.text for r in answers]
+
+
+class TestKeysThatCannotExist:
+    @pytest.mark.parametrize("number", ["99999999999", "²"])
+    async def test_it_is_not_found(self, app_client: httpx.AsyncClient, number: str) -> None:
+        headers = await _auth(app_client)
+        project = await _project(app_client, headers)
+        r = await app_client.get(f"{BASE}/issues/by-key/{project['key']}-{number}", headers=headers)
+        assert r.status_code in (404, 422), r.text

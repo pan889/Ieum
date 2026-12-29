@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import AsyncIterator
-from datetime import date, timedelta
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
 import pytest
@@ -527,3 +528,30 @@ def _all_issues(project: Project) -> object:
     from sqlalchemy import select
 
     return select(Issue).where(Issue.project_id == project.id)
+
+
+class TestWhoseToday:
+    async def test_overdue_follows_the_readers_day(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        actor: Actor,
+        project: Project,
+        issue_type: IssueType,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """서울이 11일 아침일 때 10일 마감은 지났다. UTC 로는 아직 10일이다."""
+        monkeypatch.setattr(
+            "ieum.modules.issues.calendar.utcnow", lambda: datetime(2026, 9, 10, 23, tzinfo=UTC)
+        )
+        issue = await make_issue(
+            session, permissions, actor, project, issue_type, "어제 마감", due=date(2026, 9, 10)
+        )
+        for zone, expected in (("Asia/Seoul", True), ("America/New_York", False), ("x/y", False)):
+            view = await CalendarService(session, permissions).window(
+                replace(actor, timezone=zone),
+                project_id=project.id,
+                starts_on=MONTH_START,
+                ends_on=MONTH_END,
+            )
+            assert {e.id: e.overdue for e in view.entries} == {issue: expected}, zone
