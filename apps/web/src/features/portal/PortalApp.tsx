@@ -20,6 +20,7 @@ import { useTranslation } from 'react-i18next'
 import { useAuthStore } from '@/features/auth/store'
 import { deskApi } from '@/shared/api'
 import { describeError } from '@/shared/api/errors'
+import { JourneyShell, Wordmark } from '@/shared/ui/Journey'
 import { Alert } from '@/shared/ui/primitives'
 
 import { PortalForm } from './PortalForm'
@@ -67,29 +68,30 @@ export function PortalApp() {
   }
 
   return (
-    <div className="min-h-dvh bg-bg">
-      <header className="border-b border-border bg-surface">
-        <div className="mx-auto flex max-w-3xl items-baseline gap-3 px-4 py-4">
-          <button
-            type="button"
-            className="text-lg font-semibold tracking-tight"
-            onClick={() => { go({ kind: 'home', slug: portal.data.slug }) }}
-          >
-            {portal.data.name}
-          </button>
-          <span className="text-xs text-muted">{t('desk:portal.title')}</span>
-          {/* 로그인한 고객에게는 보여 주지 않는다. 이미 들어와 있다. */}
-          {user ? (
-            <span className="ml-auto text-xs text-muted">{user.display_name}</span>
-          ) : (
-            <a className="ml-auto text-xs underline" href="/">
-              {t('desk:portal.signIn')}
-            </a>
-          )}
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-3xl px-4 py-6">
+    <JourneyShell
+      brand={
+        <button
+          type="button"
+          className="min-w-0 text-left"
+          onClick={() => { go({ kind: 'home', slug: portal.data.slug }) }}
+        >
+          <Wordmark>{portal.data.name}</Wordmark>
+        </button>
+      }
+      // 창구 이름을 "고객 지원" 으로 지은 조직이 많다. 같은 말을 두 번 적지 않는다.
+      label={portal.data.name === t('desk:portal.title') ? null : t('desk:portal.title')}
+      // 로그인한 고객에게는 로그인 링크를 보여 주지 않는다. 이미 들어와 있다.
+      aside={
+        user ? (
+          <span>{user.display_name}</span>
+        ) : (
+          <a className="font-semibold text-accent underline-offset-4 hover:underline" href="/">
+            {t('desk:portal.signIn')}
+          </a>
+        )
+      }
+    >
+      <main className="pb-14">
         {route.kind === 'home' ? (
           <PortalHome portal={portal.data} onNavigate={go} />
         ) : null}
@@ -104,7 +106,7 @@ export function PortalApp() {
           <PortalTicket portal={portal.data} issueId={route.issueId} onNavigate={go} />
         ) : null}
       </main>
-    </div>
+    </JourneyShell>
   )
 }
 

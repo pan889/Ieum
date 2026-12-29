@@ -59,8 +59,8 @@ export function SettingsNav() {
   )
 }
 
-const TAB = 'rounded-md px-2 py-1 text-xs font-medium text-muted hover:bg-surface hover:text-fg'
-const TAB_ON = 'rounded-md bg-surface px-2 py-1 text-xs font-semibold text-accent shadow-raised'
+const TAB = 'rounded-full px-2.5 py-1 text-xs font-medium text-muted hover:bg-surface hover:text-fg'
+const TAB_ON = 'rounded-full bg-surface px-2.5 py-1 text-xs font-semibold text-accent shadow-raised'
 
 function Group({
   label,
@@ -72,15 +72,19 @@ function Group({
   const { t } = useTranslation(['auth', 'admin', 'desk', 'vcs', 'imports'])
 
   return (
-    <nav className="flex flex-wrap items-center gap-1 px-3 py-2" aria-label={label}>
-      <span className="w-[6.5rem] shrink-0 text-2xs font-semibold uppercase tracking-wide text-subtle">
+    <nav className="flex flex-col gap-1 px-4 py-3 sm:flex-row sm:gap-3" aria-label={label}>
+      <span className="shrink-0 py-1 text-2xs font-semibold text-subtle sm:w-20">
         {label}
       </span>
-      {tabs.map((tab) => (
-        <Link key={tab.to} to={tab.to} className={TAB} activeProps={{ className: TAB_ON }}>
-          {t(tab.labelKey)}
-        </Link>
-      ))}
+      {/* 이름표와 탭을 **두 칸**으로 가른다. 한 줄에 흘리면 탭이 둘째 줄로 넘어갈
+          때 이름표 아래로 파고들어 어느 묶음인지 흐려진다. */}
+      <div className="-mx-2 flex min-w-0 flex-1 flex-wrap gap-1 sm:mx-0">
+        {tabs.map((tab) => (
+          <Link key={tab.to} to={tab.to} className={TAB} activeProps={{ className: TAB_ON }}>
+            {t(tab.labelKey)}
+          </Link>
+        ))}
+      </div>
     </nav>
   )
 }

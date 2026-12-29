@@ -142,16 +142,17 @@ export function PortalField({
     case 'multi_select': {
       const chosen = asList(value)
       return (
-        <fieldset className="flex flex-col gap-1">
-          <legend className="text-xs font-medium text-muted">
+        <fieldset className="flex flex-col gap-1.5">
+          <legend className="mb-1.5 text-sm font-medium text-fg">
             {field.label}
             {field.required ? ' *' : ''}
           </legend>
           {field.help ? <p className="text-xs text-muted">{field.help}</p> : null}
-          <div className="flex flex-wrap gap-1">
+          <div className="flex flex-wrap gap-2">
             {optionsOf(field).map((option) => (
               <Chip
                 key={option}
+                className="h-10 px-4 text-sm"
                 pressed={chosen.includes(option)}
                 onClick={() => {
                   const next = chosen.includes(option)

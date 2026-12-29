@@ -7,85 +7,108 @@
 
 /* 디자인 토큰. 값은 여기서만 정의하고 컴포넌트는 토큰 이름만 쓴다. */
 @layer base {
-  /* **단계가 있어야 깊이가 보인다.**
-     전에는 배경 250 에 표면 255 였다 — 2% 차이라 눈에 안 띄고, 그래서 카드도
-     표도 팝오버도 전부 같은 평면에 떠 있는 것처럼 보였다. 배경을 한 칸 더
-     내리고, 올라온 면과 가라앉은 면을 따로 둔다. */
+  /*
+     **옅은 세이지 바닥 위에 흰 카드.** 파란 업무 도구가 아니라 편안한 종이
+     위에서 일하는 느낌을 목표로 한다. 바닥·글자·선에 모두 초록 기운이 돌아야
+     흰 카드가 차갑게 뜨지 않는다 — 무채색 회색을 섞으면 그 자리만 때 묻어 보인다.
+
+     **단계가 있어야 깊이가 보인다.** 바닥과 표면이 2% 차이면 카드도 표도
+     팝오버도 한 평면에 떠 있는 것처럼 보인다. 올라온 면과 가라앉은 면을 따로 둔다.
+
+     글자와 바닥의 대비는 4.5:1 이상이다(ux-principles 8절). 값을 바꾸면
+     `tokens.test.ts` 가 두 테마의 모든 짝을 다시 센다.
+  */
   :root {
-    --ieum-bg: 248 249 251;
+    --ieum-bg: 246 248 245;
     --ieum-surface: 255 255 255;
     /* 줄 위에 마우스를 올렸을 때, 코드 배경처럼 **살짝 떠 보이는** 면. */
-    --ieum-surface-raised: 249 250 252;
+    --ieum-surface-raised: 248 250 247;
     /* 표 머리글·필터 막대처럼 **가라앉은** 면. 내용보다 뒤로 물러난다. */
-    --ieum-sunken: 245 247 250;
+    --ieum-sunken: 240 244 239;
 
     /* 테두리도 두 단계다. 대부분은 거의 안 보여야 하고(칸을 나누는 선),
        입력 칸처럼 "여기를 만진다" 는 자리만 뚜렷해야 한다. */
-    --ieum-border: 226 231 238;
-    --ieum-border-strong: 201 210 223;
+    --ieum-border: 229 235 229;
+    --ieum-border-strong: 198 211 201;
 
-    /* 글자는 세 단계. 전에는 둘뿐이라 메타 정보가 본문과 같은 무게였다. */
-    --ieum-fg: 30 41 59;
-    --ieum-muted: 91 105 124;
-    --ieum-subtle: 128 142 161;
+    /* 글자는 세 단계. 둘뿐이면 메타 정보가 본문과 같은 무게가 된다. */
+    --ieum-fg: 34 59 50;
+    --ieum-muted: 85 101 93;
+    --ieum-subtle: 95 110 100;
 
-    --ieum-accent: 39 91 187;
+    --ieum-accent: 31 115 94;
     --ieum-accent-fg: 255 255 255;
     /* 강조색 배경. `accent/15` 를 쓰면 배경 위에서 색이 탁해진다. */
-    --ieum-accent-soft: 235 242 253;
-    --ieum-danger: 190 46 46;
-    --ieum-danger-soft: 253 235 235;
-    --ieum-warning: 166 110 8;
-    --ieum-warning-soft: 253 244 227;
-    --ieum-success: 27 118 72;
-    --ieum-success-soft: 231 246 238;
+    --ieum-accent-soft: 232 243 236;
+    /* 이름 옆의 점처럼 **읽을 필요 없는** 장식에만 쓴다. 글자에는 못 쓴다. */
+    --ieum-accent-mark: 119 162 135;
+    --ieum-danger: 180 35 24;
+    --ieum-danger-fg: 255 255 255;
+    --ieum-danger-soft: 253 236 234;
+    --ieum-warning: 122 75 0;
+    --ieum-warning-soft: 255 244 220;
+    --ieum-success: 29 122 62;
+    --ieum-success-soft: 227 243 230;
+    /* **"진행" 은 강조색이 아니다.** 강조색이 초록이 되면서 진행과 완료가 둘 다
+       초록으로 읽혔다. 상태 세 갈래는 색으로 갈라져야 한다(ux-principles 5절). */
+    --ieum-progress: 49 95 140;
+    --ieum-progress-soft: 234 241 247;
 
-    --ieum-sidebar: 255 255 255;
-    --ieum-sidebar-fg: 48 61 80;
-    --ieum-sidebar-muted: 107 120 139;
-    --ieum-sidebar-hover: 246 248 251;
-    --ieum-sidebar-active: 235 242 253;
-    --ieum-sidebar-border: 226 231 238;
+    /* 옆 칸은 바닥과 한 장이다. 흰 면은 일하는 자리(카드)에만 준다. */
+    --ieum-sidebar: 246 248 245;
+    --ieum-sidebar-fg: 34 59 50;
+    --ieum-sidebar-muted: 85 101 93;
+    --ieum-sidebar-hover: 237 242 236;
+    --ieum-sidebar-active: 226 239 231;
+    --ieum-sidebar-border: 229 235 229;
 
-    /* 그림자. 전부 `shadow-sm` 이면 아무것도 안 떠 있는 것과 같다. */
-    --ieum-shadow-raised: 0 1px 2px rgb(24 39 66 / 0.035), 0 4px 12px rgb(24 39 66 / 0.02);
+    /* 그림자는 거의 안 보일 만큼. 경계는 선이, 깊이는 바닥색이 이미 말한다. */
+    --ieum-shadow-raised: 0 8px 32px rgb(37 62 46 / 0.03);
     --ieum-shadow-overlay:
-      0 20px 45px -12px rgb(18 33 57 / 0.18), 0 8px 16px -8px rgb(18 33 57 / 0.1);
+      0 24px 56px -16px rgb(37 62 46 / 0.22), 0 8px 20px -10px rgb(37 62 46 / 0.12);
+
+    --ieum-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Cpath d='m6 12 4 4 8-9' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   }
 
   [data-theme='dark'] {
-    --ieum-bg: 15 17 21;
-    --ieum-surface: 23 26 31;
-    --ieum-surface-raised: 30 34 41;
-    --ieum-sunken: 19 22 27;
+    --ieum-bg: 16 22 19;
+    --ieum-surface: 24 32 28;
+    --ieum-surface-raised: 32 42 37;
+    --ieum-sunken: 20 27 23;
 
-    --ieum-border: 45 50 59;
-    --ieum-border-strong: 65 72 84;
+    --ieum-border: 43 55 49;
+    --ieum-border-strong: 69 84 76;
 
-    --ieum-fg: 233 235 239;
-    --ieum-muted: 150 157 169;
-    --ieum-subtle: 116 123 136;
+    --ieum-fg: 230 238 233;
+    --ieum-muted: 163 179 170;
+    --ieum-subtle: 139 156 147;
 
-    --ieum-accent: 122 162 255;
-    --ieum-accent-fg: 12 16 24;
-    --ieum-accent-soft: 30 42 70;
-    --ieum-danger: 248 113 113;
-    --ieum-danger-soft: 60 30 32;
-    --ieum-warning: 224 168 62;
-    --ieum-warning-soft: 58 45 22;
-    --ieum-success: 74 190 132;
-    --ieum-success-soft: 22 48 37;
+    --ieum-accent: 108 198 166;
+    --ieum-accent-fg: 12 24 20;
+    --ieum-accent-soft: 29 58 48;
+    --ieum-accent-mark: 108 198 166;
+    --ieum-danger: 245 138 128;
+    --ieum-danger-fg: 42 15 13;
+    --ieum-danger-soft: 64 33 31;
+    --ieum-warning: 226 177 90;
+    --ieum-warning-soft: 58 46 22;
+    --ieum-success: 116 201 140;
+    --ieum-success-soft: 27 53 36;
+    --ieum-progress: 143 187 230;
+    --ieum-progress-soft: 29 49 69;
 
-    --ieum-sidebar: 23 26 31;
-    --ieum-sidebar-fg: 237 242 250;
-    --ieum-sidebar-muted: 150 160 175;
-    --ieum-sidebar-hover: 34 39 47;
-    --ieum-sidebar-active: 37 49 69;
-    --ieum-sidebar-border: 45 50 59;
+    --ieum-sidebar: 16 22 19;
+    --ieum-sidebar-fg: 230 238 233;
+    --ieum-sidebar-muted: 163 179 170;
+    --ieum-sidebar-hover: 26 35 31;
+    --ieum-sidebar-active: 29 58 48;
+    --ieum-sidebar-border: 43 55 49;
 
     --ieum-shadow-raised: 0 1px 2px 0 rgb(0 0 0 / 0.35);
     --ieum-shadow-overlay:
       0 10px 15px -3px rgb(0 0 0 / 0.5), 0 4px 6px -4px rgb(0 0 0 / 0.4);
+
+    --ieum-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Cpath d='m6 12 4 4 8-9' stroke='%230c1814' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   }
 
   html { color-scheme: light; }
@@ -93,11 +116,43 @@
 
   body {
     @apply bg-bg text-fg antialiased;
+    letter-spacing: -0.01em;
+    overflow-wrap: break-word;
   }
+  /* 한글은 자간을 조이고 **낱말에서만** 줄을 바꾼다. 안 그러면 "주세 / 요" 처럼
+     글자 사이에서 끊긴다. 영문에 같은 자간을 주면 작은 글자가 붙어 읽기 어렵다. */
+  html:lang(ko) body {
+    letter-spacing: -0.02em;
+    word-break: keep-all;
+  }
+  code, kbd, pre, samp { letter-spacing: 0; }
 
   /* 포커스 링을 제거하지 않는다 (ux-principles 접근성). */
   :focus-visible {
     @apply outline-none ring-2 ring-accent ring-offset-2 ring-offset-bg;
+  }
+  /* 입력 칸은 이미 테두리가 있다. 틈을 두고 고리를 하나 더 두르면 상자가 둘로
+     보인다 — 테두리를 강조색으로 바꾸고 고리를 바로 붙인다. */
+  input:not([type='checkbox'], [type='radio']):focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    @apply border-accent ring-[3px] ring-accent/30 ring-offset-0;
+  }
+
+  /* 체크박스. 브라우저 기본은 운영체제마다 크기와 파랑이 달라 화면에서 혼자
+     튄다. 고대비 모드에서는 우리 그림이 사라지므로 기본으로 되돌린다. */
+  input[type='checkbox'] {
+    @apply size-[1.125rem] shrink-0 cursor-pointer appearance-none rounded-[0.375rem] border border-border-strong bg-surface align-middle transition-colors;
+  }
+  input[type='checkbox']:checked {
+    @apply border-accent bg-accent bg-center bg-no-repeat;
+    background-image: var(--ieum-check);
+    background-size: 1.125rem;
+  }
+  input[type='checkbox']:disabled { @apply cursor-not-allowed opacity-50; }
+  input[type='radio'] { accent-color: rgb(var(--ieum-accent)); }
+  @media (forced-colors: active) {
+    input[type='checkbox'] { appearance: auto; }
   }
 }
 
@@ -127,7 +182,7 @@
   .ieum-markdown li { @apply my-0.5; }
   /* 체크박스 목록은 마커를 지운다 — 점과 네모가 같이 나오면 지저분하다. */
   .ieum-markdown ul.contains-task-list { @apply list-none pl-0; }
-  .ieum-markdown li.task-list-item { @apply flex items-baseline gap-2; }
+  .ieum-markdown li.task-list-item { @apply flex items-start gap-2; }
 
   .ieum-markdown code {
     @apply rounded border border-border bg-sunken px-1 py-0.5 font-mono text-[0.85em];
@@ -203,7 +258,30 @@
   }
   /* 서식 모드의 체크박스는 편집기가 그린다(markdown-it 이 아니라). */
   .ieum-markdown ul[data-type='taskList'] { @apply list-none pl-0; }
-  .ieum-markdown ul[data-type='taskList'] li { @apply flex items-baseline gap-2; }
+  .ieum-markdown ul[data-type='taskList'] li { @apply flex items-start gap-2; }
+  /* 우리가 그린 체크박스에는 글자 밑선이 없다. 첫 줄 가운데에 손으로 맞춘다. */
+  .ieum-markdown li input[type='checkbox'] { @apply mt-[0.1875rem]; }
   /* 편집기는 빈 문단을 접지 않아야 커서가 갈 자리가 남는다. */
   .ProseMirror p:empty::after { content: '\00a0'; }
+}
+
+/*
+  **넉넉한 자리.** 로그인·고객 포털·만족도 조사는 하루에 한두 번, 대개
+  휴대폰으로 연다. 업무 화면의 36px 칸을 그대로 쓰면 엄지로 누르기 어렵다.
+
+  화면마다 크기를 넘기지 않고 바깥틀에서 한 번 정한다 — 넘기는 방식이면 칸
+  하나를 빠뜨린 화면이 반드시 생긴다. 유틸리티(`h-9`)를 이겨야 하므로 레이어
+  밖에 둔다.
+*/
+.ieum-roomy input:not([type='checkbox'], [type='radio'], [type='file']),
+.ieum-roomy select {
+  min-height: 3.25rem;
+  border-radius: 0.75rem;
+  padding-inline: 1rem;
+  font-size: 1rem;
+}
+.ieum-roomy textarea {
+  border-radius: 0.75rem;
+  padding: 0.75rem 1rem;
+  font-size: 1rem;
 }

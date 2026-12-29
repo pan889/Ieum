@@ -105,17 +105,20 @@ export function PageDetail({ page, allNodes, spaceKey, onChanged }: PageDetailPr
           </nav>
         ) : null}
 
-        <div className="flex items-baseline gap-3">
-          <h1 className="text-xl font-semibold">{page.title}</h1>
+        {/* 좁은 화면에서는 손잡이가 제목 **아랫줄**로 내려간다. 한 줄에 버티면
+            제목이 한 글자씩 접힌다. */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <h1 className="text-xl font-bold tracking-tight">{page.title}</h1>
           {page.status === 'draft' ? <Badge>{t('wiki:page.draft')}</Badge> : null}
           {page.archived_at ? <Badge tone="done">{t('wiki:page.archived')}</Badge> : null}
-          <span className="ml-auto flex shrink-0 gap-2">
+          <span className="-ml-2 flex flex-wrap items-center gap-1 md:ml-auto">
             {/* 문서를 구독하면 이 문서가 바뀔 때 알림이 온다. 스페이스를
                 구독하면 그 안의 문서 전부가 온다 (notify 6절). */}
             <WatchButton target="page" id={page.id} />
             <Button
               variant="ghost"
-              className="text-xs"
+              size="sm"
+              className="px-2"
               loading={exportMd.isPending}
               onClick={() => { exportMd.mutate() }}
             >
@@ -123,7 +126,8 @@ export function PageDetail({ page, allNodes, spaceKey, onChanged }: PageDetailPr
             </Button>
             <Button
               variant="ghost"
-              className="text-xs"
+              size="sm"
+              className="px-2"
               loading={busy(false)}
               onClick={() => { exportPaper.mutate(false) }}
             >
@@ -131,13 +135,14 @@ export function PageDetail({ page, allNodes, spaceKey, onChanged }: PageDetailPr
             </Button>
             <Button
               variant="ghost"
-              className="text-xs"
+              size="sm"
+              className="px-2"
               loading={busy(true)}
               onClick={() => { exportPaper.mutate(true) }}
             >
               {t('wiki:transfer.exportWord')}
             </Button>
-            <Button variant="ghost" className="text-xs" onClick={() => { setShowHistory((v) => !v) }}>
+            <Button variant="ghost" size="sm" className="px-2" onClick={() => { setShowHistory((v) => !v) }}>
               {t('wiki:page.history')}
             </Button>
             <Button variant="secondary" onClick={() => { setEditing((v) => !v) }}>
@@ -416,7 +421,8 @@ function PageEditorForm({
               : t('wiki:draft.sharedUnsaved')}
             <Button
               variant="ghost"
-              className="text-xs"
+              size="sm"
+              className="px-2"
               loading={discard.isPending}
               onClick={() => { discard.mutate() }}
             >

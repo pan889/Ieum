@@ -11,6 +11,7 @@
  */
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import clsx from 'clsx'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -19,8 +20,10 @@ import type { PortalInfo } from '@ieum/api-client'
 import { useAuthStore } from '@/features/auth/store'
 import { deskApi } from '@/shared/api'
 import { describeError } from '@/shared/api/errors'
-import { Alert, Button, Card, Textarea } from '@/shared/ui/primitives'
+import { JourneyLayout, Sheet } from '@/shared/ui/Journey'
+import { Alert, Button, Textarea } from '@/shared/ui/primitives'
 
+import { BackLink } from './BackLink'
 import { StateBadge } from './PortalHome'
 import type { PortalRoute } from './routes'
 
@@ -67,54 +70,52 @@ export function PortalTicket({
   const answers = ticket.data.answers.filter((answer) => display(answer.value) !== '')
 
   return (
-    <article className="flex flex-col gap-4">
-      <header className="flex flex-col gap-2">
-        <div className="flex items-baseline gap-2">
-          <span className="text-xs font-medium text-muted">{ticket.data.key}</span>
-          <StateBadge
-            name={ticket.data.state_name}
-            category={ticket.data.state_category}
+    <JourneyLayout
+      intro={
+        <header className="lg:sticky lg:top-8 lg:pt-6">
+          <BackLink
+            label={t('desk:portal.myRequests')}
+            onClick={() => { onNavigate({ kind: 'home', slug: portal.slug }) }}
           />
-        </div>
-        <h1 className="text-xl font-semibold">{ticket.data.summary}</h1>
-        <p className="text-xs text-muted">
-          {t('desk:portal.requestedOn', {
-            date: dates.format(new Date(ticket.data.created_at)),
-          })}
-          {ticket.data.request_type_name ? ` · ${ticket.data.request_type_name}` : ''}
-        </p>
-      </header>
-
-      {ticket.data.description ? (
-        // 마크다운으로 렌더하지 않는다. 고객이 적은 글이고, 여기서 서식을
-        // 살리면 붙여넣은 링크·표가 의도와 다르게 그려진다. 줄바꿈만 살린다.
-        <Card className="whitespace-pre-wrap text-sm">{ticket.data.description}</Card>
-      ) : null}
-
-      {answers.length > 0 ? (
-        <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-sm">
-          {answers.map((answer) => (
-            <div key={answer.key} className="col-span-2 grid grid-cols-subgrid">
-              {/* 라벨은 관리자가 입력한 데이터라 번역하지 않는다. */}
-              <dt className="text-muted">{answer.label}</dt>
-              <dd>{display(answer.value)}</dd>
-            </div>
-          ))}
-        </dl>
+          <div className="mt-5 flex items-center gap-2.5">
+            <StateBadge name={ticket.data.state_name} category={ticket.data.state_category} />
+            <span className="font-mono text-xs text-muted">{ticket.data.key}</span>
+          </div>
+          <h1 className="mt-3 text-2xl font-bold leading-tight tracking-tighter sm:text-[1.875rem] sm:leading-[1.4]">
+            {ticket.data.summary}
+          </h1>
+          <p className="mt-2.5 text-sm text-muted">
+            {t('desk:portal.requestedOn', {
+              date: dates.format(new Date(ticket.data.created_at)),
+            })}
+            {ticket.data.request_type_name ? ` · ${ticket.data.request_type_name}` : ''}
+          </p>
+        </header>
+      }
+    >
+      {ticket.data.description || answers.length > 0 ? (
+        <Sheet className="flex flex-col gap-5 sm:p-7">
+          {ticket.data.description ? (
+            // 마크다운으로 렌더하지 않는다. 고객이 적은 글이고, 여기서 서식을
+            // 살리면 붙여넣은 링크·표가 의도와 다르게 그려진다. 줄바꿈만 살린다.
+            <p className="whitespace-pre-wrap text-base">{ticket.data.description}</p>
+          ) : null}
+          {answers.length > 0 ? (
+            <dl className="divide-y divide-border text-sm">
+              {answers.map((answer) => (
+                <div key={answer.key} className="flex flex-col gap-0.5 py-3 first:pt-0 last:pb-0">
+                  {/* 라벨은 관리자가 입력한 데이터라 번역하지 않는다. */}
+                  <dt className="text-xs text-muted">{answer.label}</dt>
+                  <dd className="break-words">{display(answer.value)}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : null}
+        </Sheet>
       ) : null}
 
       <Conversation portal={portal} issueId={issueId} />
-
-      <Button
-        className="self-start text-xs"
-        variant="ghost"
-        onClick={() => {
-          onNavigate({ kind: 'home', slug: portal.slug })
-        }}
-      >
-        {t('desk:portal.myRequests')}
-      </Button>
-    </article>
+    </JourneyLayout>
   )
 }
 
@@ -152,8 +153,8 @@ function Conversation({ portal, issueId }: { portal: PortalInfo; issueId: string
   })
 
   return (
-    <section className="flex flex-col gap-3 border-t border-border pt-4">
-      <h2 className="text-sm font-semibold uppercase tracking-wide text-muted">
+    <Sheet className="flex flex-col gap-5 sm:p-7">
+      <h2 className="text-md font-bold tracking-tight">
         {t('desk:portal.conversation')}
       </h2>
 
@@ -162,29 +163,37 @@ function Conversation({ portal, issueId }: { portal: PortalInfo; issueId: string
         <p className="text-sm text-muted">{t('desk:portal.conversationEmpty')}</p>
       ) : null}
 
-      <ul className="flex flex-col gap-3">
-        {(replies.data ?? []).map((reply) => (
-          <li key={reply.id} className="flex flex-col gap-1">
-            <span className="text-xs text-muted">
-              {reply.author_id && reply.author_id === user?.id
-                ? t('desk:portal.fromMe')
-                : t('desk:portal.fromSupport')}
-              {' · '}
-              {times.format(new Date(reply.created_at))}
-            </span>
-            {/* 마크다운으로 렌더하지 않는다. 고객이 적은 글이고, 상담원의
-                회신도 고객이 읽을 글이다 — 서식을 살리면 붙여넣은 링크·표가
-                의도와 다르게 그려진다. 줄바꿈만 살린다. */}
-            <p className="whitespace-pre-wrap rounded-md border border-border bg-surface px-3 py-2 text-sm">
-              {reply.body}
-            </p>
-          </li>
-        ))}
+      {/* 내가 쓴 것은 오른쪽, 답은 왼쪽. 누가 말했는지는 글자로도 적는다 —
+          자리만으로 말하면 낭독기에는 아무것도 전해지지 않는다. */}
+      <ul className="flex flex-col gap-4">
+        {(replies.data ?? []).map((reply) => {
+          const mine = Boolean(reply.author_id) && reply.author_id === user?.id
+          return (
+            <li key={reply.id} className={clsx('flex flex-col gap-1.5', mine && 'items-end')}>
+              <span className="px-1 text-xs text-muted">
+                {mine ? t('desk:portal.fromMe') : t('desk:portal.fromSupport')}
+                {' · '}
+                {times.format(new Date(reply.created_at))}
+              </span>
+              {/* 마크다운으로 렌더하지 않는다. 고객이 적은 글이고, 상담원의
+                  회신도 고객이 읽을 글이다 — 서식을 살리면 붙여넣은 링크·표가
+                  의도와 다르게 그려진다. 줄바꿈만 살린다. */}
+              <p
+                className={clsx(
+                  'max-w-[88%] whitespace-pre-wrap break-words rounded-card px-4 py-3 text-sm',
+                  mine ? 'rounded-tr-md bg-accent-soft' : 'rounded-tl-md bg-sunken',
+                )}
+              >
+                {reply.body}
+              </p>
+            </li>
+          )
+        })}
       </ul>
 
       {user ? (
         <form
-          className="flex flex-col gap-2"
+          className="flex flex-col gap-3 border-t border-border pt-5"
           onSubmit={(event) => {
             event.preventDefault()
             send.mutate()
@@ -201,13 +210,14 @@ function Conversation({ portal, issueId }: { portal: PortalInfo; issueId: string
           />
           <Button
             type="submit"
-            className="self-start"
+            size="lg"
+            className="w-full"
             disabled={draft.trim() === '' || send.isPending}
           >
             {send.isPending ? t('desk:form.sending') : t('desk:portal.replySubmit')}
           </Button>
         </form>
       ) : null}
-    </section>
+    </Sheet>
   )
 }

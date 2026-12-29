@@ -13,7 +13,8 @@ import type { PortalInfo } from '@ieum/api-client'
 import { useAuthStore } from '@/features/auth/store'
 import { deskApi } from '@/shared/api'
 import { describeError } from '@/shared/api/errors'
-import { Alert, Badge, Card } from '@/shared/ui/primitives'
+import { Glyph } from '@/shared/ui/Journey'
+import { Alert, Badge } from '@/shared/ui/primitives'
 
 import type { PortalRoute } from './routes'
 
@@ -43,13 +44,15 @@ export function PortalHome({
   const dates = new Intl.DateTimeFormat(i18n.language, { dateStyle: 'medium' })
 
   return (
-    <div className="flex flex-col gap-8">
-      <section className="flex flex-col gap-3">
+    <div className="grid items-start gap-10 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] lg:gap-12 lg:pt-4">
+      <section className="flex flex-col gap-6">
         <div>
-          <h1 className="text-xl font-semibold">{t('desk:portal.pick')}</h1>
-          {portal.description ? (
-            <p className="mt-1 text-sm text-muted">{portal.description}</p>
-          ) : null}
+          <h1 className="text-3xl font-bold leading-tight tracking-tighter sm:text-[2.125rem] sm:leading-[1.4]">
+            {t('desk:portal.pick')}
+          </h1>
+          <p className="mt-2.5 text-base text-muted">
+            {portal.description ? portal.description : t('desk:portal.guide')}
+          </p>
         </div>
 
         {forms.isError ? <Alert>{describeError(forms.error)}</Alert> : null}
@@ -60,20 +63,28 @@ export function PortalHome({
           <p className="text-sm text-muted">{t('desk:portal.pickEmpty')}</p>
         ) : null}
 
-        <ul className="flex flex-col gap-2">
+        <ul className="flex flex-col gap-3">
           {(forms.data ?? []).map((form) => (
             <li key={form.id}>
               <button
                 type="button"
-                className="w-full rounded-md border border-border bg-surface px-4 py-3 text-left hover:border-accent"
+                className="group flex w-full items-center gap-4 rounded-card border border-border bg-surface p-5 text-left shadow-raised transition-colors hover:border-accent"
                 onClick={() => {
                   onNavigate({ kind: 'form', slug: portal.slug, requestTypeId: form.id })
                 }}
               >
-                <span className="block text-sm font-medium">{form.name}</span>
-                {form.description ? (
-                  <span className="mt-0.5 block text-xs text-muted">{form.description}</span>
-                ) : null}
+                <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-accent-soft text-accent">
+                  <Glyph name="request" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-md font-semibold tracking-tight">{form.name}</span>
+                  {form.description ? (
+                    <span className="mt-0.5 block text-sm text-muted">{form.description}</span>
+                  ) : null}
+                </span>
+                <span className="text-subtle group-hover:text-accent">
+                  <Glyph name="next" />
+                </span>
               </button>
             </li>
           ))}
@@ -81,40 +92,47 @@ export function PortalHome({
       </section>
 
       {user ? (
-        <section className="flex flex-col gap-3">
-          <h2 className="text-sm font-semibold uppercase tracking-wide text-muted">
-            {t('desk:portal.myRequests')}
-          </h2>
+        <section className="flex flex-col gap-3 lg:pt-2">
+          <h2 className="px-1 text-md font-bold tracking-tight">{t('desk:portal.myRequests')}</h2>
           {mine.isError ? <Alert>{describeError(mine.error)}</Alert> : null}
           {mine.isSuccess && mine.data.items.length === 0 ? (
-            <p className="text-sm text-muted">{t('desk:portal.myRequestsEmpty')}</p>
+            <p className="rounded-card border border-border bg-surface p-5 text-sm text-muted">
+              {t('desk:portal.myRequestsEmpty')}
+            </p>
           ) : null}
-          <ul className="flex flex-col gap-2">
-            {(mine.data?.items ?? []).map((ticket) => (
-              <li key={ticket.id}>
-                <button
-                  type="button"
-                  className="flex w-full items-baseline gap-3 rounded-md border border-border bg-surface px-4 py-3 text-left hover:border-accent"
-                  onClick={() => {
-                    onNavigate({ kind: 'ticket', slug: portal.slug, issueId: ticket.id })
-                  }}
-                >
-                  <span className="text-sm font-medium">{ticket.summary}</span>
-                  <span className="ml-auto shrink-0 text-xs text-muted">
-                    {t('desk:portal.requestedOn', {
-                      date: dates.format(new Date(ticket.created_at)),
-                    })}
-                  </span>
-                  {/* 상태 **이름**은 관리자가 지은 데이터라 번역하지 않는다.
-                      색은 category(시스템 값)가 정한다. */}
-                  <StateBadge name={ticket.state_name} category={ticket.state_category} />
-                </button>
-              </li>
-            ))}
-          </ul>
+          {(mine.data?.items ?? []).length > 0 ? (
+            <ul className="divide-y divide-border overflow-hidden rounded-card border border-border bg-surface shadow-raised">
+              {(mine.data?.items ?? []).map((ticket) => (
+                <li key={ticket.id}>
+                  <button
+                    type="button"
+                    // 목록이 넘치는 것을 자르므로 고리를 안쪽으로 그린다.
+                    className="flex w-full items-center gap-3 px-5 py-4 text-left transition-colors hover:bg-surface-raised focus-visible:ring-inset focus-visible:ring-offset-0"
+                    onClick={() => {
+                      onNavigate({ kind: 'ticket', slug: portal.slug, issueId: ticket.id })
+                    }}
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-sm font-semibold">{ticket.summary}</span>
+                      <span className="mt-0.5 block text-xs text-muted">
+                        {t('desk:portal.requestedOn', {
+                          date: dates.format(new Date(ticket.created_at)),
+                        })}
+                      </span>
+                    </span>
+                    {/* 상태 **이름**은 관리자가 지은 데이터라 번역하지 않는다.
+                        색은 category(시스템 값)가 정한다. */}
+                    <StateBadge name={ticket.state_name} category={ticket.state_category} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : null}
         </section>
       ) : (
-        <Card className="text-sm text-muted">{t('desk:portal.signedOut')}</Card>
+        <p className="rounded-card bg-accent-soft p-5 text-sm leading-6 text-fg lg:mt-2">
+          {t('desk:portal.signedOut')}
+        </p>
       )}
     </div>
   )

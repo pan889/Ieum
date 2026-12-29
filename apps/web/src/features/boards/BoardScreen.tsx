@@ -310,7 +310,9 @@ function Column({
   return (
     <div
       className={clsx(
-        'flex w-72 shrink-0 flex-col rounded-card border bg-surface',
+        // 칸은 가라앉고 카드가 뜬다. 둘 다 흰색이면 어디까지가 카드인지 선으로만
+        // 읽어야 한다.
+        'flex w-72 shrink-0 flex-col rounded-card border bg-sunken',
         over ? 'border-accent' : 'border-border',
       )}
       onDragOver={(e) => {
@@ -325,8 +327,8 @@ function Column({
         onDrop()
       }}
     >
-      <div className="flex items-baseline gap-2 border-b border-border px-3 py-2">
-        <h2 className="text-sm font-medium">{column.name}</h2>
+      <div className="flex items-baseline gap-2 px-4 pb-1 pt-3">
+        <h2 className="text-sm font-semibold">{column.name}</h2>
         <span
           className={clsx('text-xs', column.over_wip ? 'font-medium text-danger' : 'text-muted')}
           title={column.over_wip ? t('boards:column.overWip') : undefined}

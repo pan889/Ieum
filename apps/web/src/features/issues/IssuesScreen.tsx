@@ -422,7 +422,7 @@ export function IssuesScreen() {
                           : 'border-b border-border outline-none last:border-0 hover:bg-surface-raised'
                       }
                     >
-                      <td className="px-2 align-top">
+                      <td className="px-2 align-middle">
                         <input
                           type="checkbox"
                           aria-label={t('issues:bulk.select')}

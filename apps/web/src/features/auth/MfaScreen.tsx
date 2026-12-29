@@ -56,14 +56,20 @@ export function MfaScreen() {
   const showCode = !showPasskey
 
   return (
-    <AuthLayout title={t('auth:mfa.title')} subtitle={t('auth:mfa.subtitle')}>
+    <AuthLayout
+      title={t('auth:mfa.title')}
+      // 패스키를 먼저 내미는 화면에서 "6자리 코드를 넣으라" 고 하면 거짓말이다.
+      {...(showCode && !useBackup ? { subtitle: t('auth:mfa.subtitle') } : {})}
+      symbol="shield"
+      steps={{ labels: [t('auth:login.submit'), t('auth:mfa.title')], current: 1 }}
+    >
       <div className="flex flex-col gap-4">
         {verify.isError ? <Alert>{describeError(verify.error)}</Alert> : null}
         {passkey.isError ? <Alert>{describeError(passkey.error)}</Alert> : null}
 
         {showPasskey ? (
           <>
-            <Button loading={passkey.isPending} onClick={() => { passkey.mutate() }}>
+            <Button size="lg" loading={passkey.isPending} onClick={() => { passkey.mutate() }}>
               {passkey.isPending
                 ? t('auth:mfa.passkeyPrompt')
                 : t('auth:mfa.usePasskey')}
@@ -92,7 +98,7 @@ export function MfaScreen() {
               value={code}
               onChange={(e) => { setCode(e.target.value) }}
             />
-            <Button type="submit" loading={verify.isPending}>
+            <Button type="submit" size="lg" loading={verify.isPending}>
               {t('auth:mfa.submit')}
             </Button>
             <Button

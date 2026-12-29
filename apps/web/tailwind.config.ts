@@ -35,12 +35,16 @@ export default {
         accent: 'rgb(var(--ieum-accent) / <alpha-value>)',
         'accent-fg': 'rgb(var(--ieum-accent-fg) / <alpha-value>)',
         'accent-soft': 'rgb(var(--ieum-accent-soft) / <alpha-value>)',
+        'accent-mark': 'rgb(var(--ieum-accent-mark) / <alpha-value>)',
         danger: 'rgb(var(--ieum-danger) / <alpha-value>)',
+        'danger-fg': 'rgb(var(--ieum-danger-fg) / <alpha-value>)',
         'danger-soft': 'rgb(var(--ieum-danger-soft) / <alpha-value>)',
         warning: 'rgb(var(--ieum-warning) / <alpha-value>)',
         'warning-soft': 'rgb(var(--ieum-warning-soft) / <alpha-value>)',
         success: 'rgb(var(--ieum-success) / <alpha-value>)',
         'success-soft': 'rgb(var(--ieum-success-soft) / <alpha-value>)',
+        progress: 'rgb(var(--ieum-progress) / <alpha-value>)',
+        'progress-soft': 'rgb(var(--ieum-progress-soft) / <alpha-value>)',
         sidebar: 'rgb(var(--ieum-sidebar) / <alpha-value>)',
         'sidebar-fg': 'rgb(var(--ieum-sidebar-fg) / <alpha-value>)',
         'sidebar-muted': 'rgb(var(--ieum-sidebar-muted) / <alpha-value>)',
@@ -101,7 +105,13 @@ export default {
         '2xl': ['1.5rem', { lineHeight: '2rem', letterSpacing: '-0.018em' }],
         '3xl': ['1.875rem', { lineHeight: '2.25rem', letterSpacing: '-0.022em' }],
       },
-      borderRadius: { card: '0.625rem' },
+      /**
+       * 모서리는 **크기에 맞춰** 커진다. 단추·칸은 10px, 카드는 18px, 로그인처럼
+       * 한 장짜리 화면은 24px. 셋이 같으면 큰 카드는 각져 보이고 작은 단추는
+       * 알약이 된다.
+       */
+      borderRadius: { md: '0.625rem', lg: '0.875rem', card: '1.125rem', sheet: '1.5rem' },
+      letterSpacing: { tight: '-0.035em', tighter: '-0.05em' },
       boxShadow: {
         raised: 'var(--ieum-shadow-raised)',
         overlay: 'var(--ieum-shadow-overlay)',

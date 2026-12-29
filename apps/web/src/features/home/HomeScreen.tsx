@@ -137,10 +137,10 @@ export function HomeScreen() {
 
   return (
     <section className="mx-auto flex max-w-6xl flex-col gap-6">
-      <header className="flex flex-col gap-5 border-b border-border pb-6 md:flex-row md:items-end md:justify-between">
+      <header className="flex flex-col gap-5 md:flex-row md:items-end md:justify-between">
         <div className="min-w-0">
-          <p className="text-xs font-medium text-muted">{formattedToday}</p>
-          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-fg">{t('home:title')}</h1>
+          <p className="text-xs font-semibold text-accent">{formattedToday}</p>
+          <h1 className="mt-1 text-3xl font-bold tracking-tighter text-fg">{t('home:title')}</h1>
           <p data-testid="home-summary" className={calm ? 'mt-1 text-sm text-muted' : 'mt-1 text-sm font-medium text-fg'}>
             {summaryFailed
               ? t('home:summaryUnavailable')
@@ -152,13 +152,13 @@ export function HomeScreen() {
           </p>
         </div>
         <div className="grid grid-cols-2 gap-2 sm:gap-3" aria-label={t('home:due.summary')}>
-          <div className="flex min-w-36 items-center justify-between gap-5 rounded-lg border border-border bg-surface px-4 py-3 shadow-raised">
+          <div className="flex min-w-36 items-center justify-between gap-5 rounded-card border border-border bg-surface px-4 py-3 shadow-raised">
             <span className="text-xs font-medium text-muted">{t('home:due.overdue')}</span>
             <span className={counts.overdue > 0 && summaryReady ? 'text-xl font-semibold tabular-nums text-danger' : 'text-xl font-semibold tabular-nums text-fg'}>
               {summaryReady ? counts.overdue : '–'}
             </span>
           </div>
-          <div className="flex min-w-36 items-center justify-between gap-5 rounded-lg border border-border bg-surface px-4 py-3 shadow-raised">
+          <div className="flex min-w-36 items-center justify-between gap-5 rounded-card border border-border bg-surface px-4 py-3 shadow-raised">
             <span className="text-xs font-medium text-muted">{t('home:due.today')}</span>
             <span className="text-xl font-semibold tabular-nums text-fg">
               {summaryReady ? counts.today : '–'}
@@ -409,12 +409,12 @@ function Panel({
   children: ReactNode
 }) {
   return (
-    <Card className="flex flex-col overflow-hidden p-0">
-      <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
-        <h2 className="truncate text-sm font-semibold text-fg">{title}</h2>
+    <Card className="flex flex-col overflow-hidden !p-0">
+      <div className="flex items-center justify-between gap-2 px-6 pb-1 pt-5">
+        <h2 className="truncate text-md font-bold tracking-tight text-fg">{title}</h2>
         {action}
       </div>
-      <div className="flex flex-col px-5 py-2.5">
+      <div className="flex flex-col px-6 pb-5 pt-2">
         {error === null || error === undefined ? null : <Alert>{describeError(error)}</Alert>}
         {empty === null ? null : (
           <p className="py-5 text-center text-sm text-muted">{empty}</p>

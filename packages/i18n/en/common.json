@@ -115,5 +115,7 @@
   "state.pickProject": "Pick a project first",
   "state.pickProjectHint": "Choose one above and this screen fills in with that project’s work.",
   "theme.label": "Appearance",
-  "source.label": "Source code (AGPL-3.0)"
+  "source.label": "Source code (AGPL-3.0)",
+  "steps.label": "Progress",
+  "steps.done": "(done)"
 }
