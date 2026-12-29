@@ -158,6 +158,11 @@ def record_audit(
 #: 다른 모듈이 남기는 감사 행동. 이름의 정본은 `identity.audit` 이고, 조회
 #: 화면의 필터 목록도 거기서 나온다 — 여기서 새로 지어내면 목록에서 빠진다.
 AUDIT_SECURITY_MFA_POLICY_CHANGED = _audit.SECURITY_MFA_POLICY_CHANGED
+AUDIT_ROLE_CREATED = _audit.ROLE_CREATED
+AUDIT_ROLE_UPDATED = _audit.ROLE_UPDATED
+AUDIT_ROLE_DELETED = _audit.ROLE_DELETED
+AUDIT_ROLE_ASSIGNED = _audit.ROLE_ASSIGNED
+AUDIT_ROLE_REVOKED = _audit.ROLE_REVOKED
 
 
 async def invite_customer(

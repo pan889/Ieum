@@ -21,7 +21,7 @@ from ieum.core.deps import (
     PermissionDep,
     UserAgent,
 )
-from ieum.core.exceptions import AuthenticationError, ValidationError
+from ieum.core.exceptions import AuthenticationError, IeumError, ValidationError
 from ieum.core.pagination import DEFAULT_LIMIT, MAX_LIMIT, PageRequest
 from ieum.core.permissions import Scope, get_permission_service
 from ieum.core.time import utcnow
@@ -310,9 +310,16 @@ async def finish_webauthn_authentication(
     session: DbSession,
     settings: AppSettings,
 ) -> None:
-    await MFAService(session, settings).verify_webauthn(
-        user_id=actor.user_id, session_id=_session_of(actor), response_json=body.response
-    )
+    session_id = _session_of(actor)
+    try:
+        await MFAService(session, settings).verify_webauthn(
+            user_id=actor.user_id, session_id=session_id, response_json=body.response
+        )
+    except IeumError:
+        # 실패해도 챌린지는 소진되고 감사 기록은 남아야 한다. 롤백하면 둘 다
+        # 사라져 같은 챌린지에 다시 답할 수 있다.
+        await session.commit()
+        raise
     await session.commit()
 
 
@@ -456,10 +463,10 @@ async def update_profile(
     session: DbSession,
     settings: AppSettings,
 ) -> UserResponse:
-    """언어 설정. 브라우저가 아니라 서버가 기억한다 — 다른 기기에서도 같은
-    언어로 열리고, 알림 메일도 이 값으로 렌더된다."""
+    """언어와 시간대. 브라우저가 아니라 서버가 기억한다 — 다른 기기에서도 같은
+    언어로 열리고, 알림 메일과 달력·검색의 "오늘" 도 이 값을 쓴다."""
     user = await UserService(session, settings).update_profile(
-        user_id=actor.user_id, locale=body.locale
+        user_id=actor.user_id, locale=body.locale, timezone=body.timezone
     )
     await session.commit()
     return UserResponse.model_validate(user)

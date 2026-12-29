@@ -109,9 +109,11 @@ class ChangePasswordRequest(BaseModel):
 
 
 class ProfileUpdateRequest(BaseModel):
-    """본인 설정 변경. 지금은 언어만."""
+    """본인 설정 변경. **안 보낸 것은 안 바꾼다.**"""
 
-    locale: str = Field(min_length=2, max_length=16)
+    locale: str | None = Field(default=None, min_length=2, max_length=16)
+    #: IANA 이름. 실재하는지는 서비스가 본다.
+    timezone: str | None = Field(default=None, max_length=64)
 
 
 class UserResponse(BaseModel):

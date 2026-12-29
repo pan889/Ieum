@@ -269,6 +269,10 @@ class PermissionService:
         registry.get(permission)
         if not actor.is_active or actor.is_customer:
             return Acl(permission=permission)
+        # `has()` 와 같은 교집합이다. 여기서 빼먹으면 단건은 막히는데 목록·검색은
+        # 토큰이 고르지 않은 권한까지 열린다.
+        if not actor.scope_allows(permission):
+            return Acl(permission=permission)
         result = await actor.cached(
             ("acl", permission),
             lambda: self.resolver.acl_for(session, actor, permission),

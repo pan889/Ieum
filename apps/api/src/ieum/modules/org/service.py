@@ -177,8 +177,15 @@ class RoleService:
         )
         self._roles.add(role)
         await self._s.flush()
-        for permission in grants:
+        granted = list(dict.fromkeys(grants))
+        for permission in granted:
             self._roles.grant(role.id, permission)
+        self._record(
+            actor,
+            identity.AUDIT_ROLE_CREATED,
+            role,
+            {"scope_kind": scope_kind, "grants": sorted(granted), "require_mfa": require_mfa},
+        )
         return role
 
     async def assign(
@@ -199,12 +206,15 @@ class RoleService:
                 f"'{role.name}' 은 {role.scope_kind} 스코프 역할이다.",
                 code="org.role_scope_mismatch",
             )
-        return self._roles.assign(
+        assignment, created = await self._roles.assign_once(
             role_id=role_id,
             scope=scope,
             principal_kind=principal_kind,
             principal_id=principal_id,
         )
+        if created:
+            await self._record_assignment(actor, identity.AUDIT_ROLE_ASSIGNED, role, assignment)
+        return assignment
 
     async def list_roles(self, actor: Actor) -> list[RoleView]:
         """역할 목록 — 권한과 할당 수까지.
@@ -242,6 +252,7 @@ class RoleService:
         """
         await self._perms.require(self._s, actor, perms.ROLE_MANAGE, scope=Scope.global_())
         role = await self._require_role(role_id)
+        changed: dict[str, object] = {}
 
         if grants is not None:
             if role.is_builtin:
@@ -254,12 +265,23 @@ class RoleService:
             # 자기 발을 쏘는 자리. 마지막 관리자가 자기 역할에서 이 권한을
             # 빼면 역할 화면 자체를 영구히 잃는다.
             await self._refuse_self_lockout(actor, role, grants)
+            before = set(await self._roles.grants_of(role.id))
             await self._roles.replace_grants(role.id, grants)
+            # 통째로 적지 않고 차이를 적는다. "누가 이 권한을 넣었나" 를 두 기록을
+            # 견주지 않고 읽을 수 있어야 한다.
+            if added := sorted(set(grants) - before):
+                changed["granted"] = added
+            if removed := sorted(before - set(grants)):
+                changed["revoked"] = removed
 
-        if description is not None:
+        if description is not None and (description or None) != role.description:
             role.description = description or None
-        if require_mfa is not None:
+            changed["description"] = role.description
+        if require_mfa is not None and require_mfa != role.require_mfa:
             role.require_mfa = require_mfa
+            changed["require_mfa"] = require_mfa
+        if changed:
+            self._record(actor, identity.AUDIT_ROLE_UPDATED, role, changed)
         await self._s.flush()
         return role
 
@@ -276,6 +298,16 @@ class RoleService:
                 code="org.role_is_builtin",
             )
         await self._refuse_self_lockout(actor, role, [])
+        self._record(
+            actor,
+            identity.AUDIT_ROLE_DELETED,
+            role,
+            {
+                "grants": await self._roles.grants_of(role_id),
+                # 몇 사람의 권한이 함께 사라졌는지. "왜 안 되지" 의 답이다.
+                "dropped_assignments": len(await self._roles.assignments_of(role_id)),
+            },
+        )
         await self._roles.delete_role(role_id)
 
     async def assignments(self, actor: Actor, role_id: UUID) -> list[RoleAssignment]:
@@ -303,7 +335,42 @@ class RoleService:
                 "자기 관리자 역할은 스스로 회수할 수 없다.",
                 code="org.cannot_revoke_own_admin",
             )
+        await self._record_assignment(actor, identity.AUDIT_ROLE_REVOKED, role, assignment)
         await self._roles.delete_assignment(assignment_id)
+
+    def _record(self, actor: Actor, action: str, role: Role, metadata: dict[str, object]) -> None:
+        identity.record_audit(
+            self._s,
+            action=action,
+            actor_id=actor.user_id,
+            target_type="role",
+            target_id=role.id,
+            metadata={"name": role.name, **metadata},
+        )
+
+    async def _record_assignment(
+        self, actor: Actor, action: str, role: Role, assignment: RoleAssignment
+    ) -> None:
+        """누구에게 어디서 주었나(뺐나). 이름도 함께 적는다 — 주체는 나중에
+        지워질 수 있고, 그때 id 만 남은 기록은 읽을 수 없다."""
+        if assignment.principal_kind == "group":
+            group = await identity.get_group(self._s, assignment.principal_id)
+            label = group.name if group else None
+        else:
+            user = await identity.get_user(self._s, assignment.principal_id)
+            label = user.email if user else None
+        self._record(
+            actor,
+            action,
+            role,
+            {
+                "scope_kind": assignment.scope_kind,
+                "scope_id": str(assignment.scope_id) if assignment.scope_id else None,
+                "principal_kind": assignment.principal_kind,
+                "principal_id": str(assignment.principal_id),
+                "principal": label,
+            },
+        )
 
     async def _require_role(self, role_id: UUID) -> Role:
         role = await self._roles.get(role_id)

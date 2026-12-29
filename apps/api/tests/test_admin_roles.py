@@ -23,7 +23,7 @@ from ieum.core.exceptions import (
 )
 from ieum.core.ids import new_id
 from ieum.core.permissions import PermissionService, Scope
-from ieum.modules.identity.models import User
+from ieum.modules.identity.models import AuditLog, User
 from ieum.modules.org import permissions as perms
 from ieum.modules.org.models import PermissionGrant, Role, RoleAssignment
 from ieum.modules.org.repository import OrgPermissionResolver
@@ -148,7 +148,9 @@ class TestFixingACustomRole:
             scope_kind="global",
             grants=[perms.PROJECT_VIEW, perms.PROJECT_CREATE],
         )
+        await session.flush()
         await service.update_role(actor, role.id, grants=[perms.PROJECT_VIEW])
+        await session.flush()
 
         rows = (
             await session.execute(
@@ -203,6 +205,7 @@ class TestFixingACustomRole:
             scope_kind="global",
             grants=[perms.PROJECT_VIEW],
         )
+        await session.flush()
         updated = await service.update_role(
             actor, role.id, grants=[perms.PROJECT_VIEW, issue_perms.ISSUE_CREATE]
         )
@@ -378,3 +381,99 @@ class TestSelfLockout:
         with pytest.raises(ConflictError) as exc:
             await RoleService(session, permissions).update_role(actor, role.id, grants=[])
         assert exc.value.code == "org.cannot_drop_own_role_manage"
+
+
+class TestAssigningTwice:
+    """전역 할당은 `scope_id` 가 비어 있고, Postgres 는 NULL 끼리 다르다고 본다.
+    그래서 같은 역할이 두 번 들어갔고 **하나를 회수해도 권한이 남았다.**"""
+
+    @pytest.mark.parametrize("where", ["global", "project"])
+    async def test_it_stays_one_and_one_revoke_is_enough(
+        self, session: AsyncSession, permissions: PermissionService, where: str
+    ) -> None:
+        person, _ = await _admin(session)
+        target = await _person(session)
+        role = Role(name=f"R {new_id()}", scope_kind=where)
+        session.add(role)
+        await session.flush()
+        service = RoleService(session, permissions)
+        scope = Scope.global_() if where == "global" else Scope.project(new_id())
+
+        for _ in range(2):
+            await service.assign(
+                actor_for(person),
+                role_id=role.id,
+                scope=scope,
+                principal_kind="user",
+                principal_id=target.id,
+            )
+        rows = await service.assignments(actor_for(person), role.id)
+        assert len(rows) == 1
+
+        await service.revoke(actor_for(person), rows[0].id)
+        assert await service.assignments(actor_for(person), role.id) == []
+
+    async def test_a_scoped_assignment_without_a_scope_is_a_bad_request(self) -> None:
+        from pydantic import ValidationError as SchemaError
+
+        from ieum.modules.org.schemas import RoleAssignRequest
+
+        with pytest.raises(SchemaError):
+            RoleAssignRequest(
+                role_id=new_id(),
+                scope_kind="project",
+                principal_kind="user",
+                principal_id=new_id(),
+            )
+
+
+class TestEveryChangeIsAudited:
+    async def test_from_creation_to_deletion(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        """권한이 어떻게 늘었는지에 답할 곳은 감사 로그뿐이다 (auth.md 6절)."""
+        person, _ = await _admin(session)
+        target = await _person(session)
+        actor = actor_for(person)
+        service = RoleService(session, permissions)
+
+        role = await service.create_role(
+            actor, name=f"Audited {new_id()}", scope_kind="global", grants=[perms.PROJECT_VIEW]
+        )
+        await session.flush()
+        await service.update_role(actor, role.id, grants=[perms.PROJECT_EDIT])
+        # 바뀐 것이 없으면 적지 않는다.
+        await service.update_role(actor, role.id, grants=[perms.PROJECT_EDIT])
+        for _ in range(2):
+            await service.assign(
+                actor,
+                role_id=role.id,
+                scope=Scope.global_(),
+                principal_kind="user",
+                principal_id=target.id,
+            )
+        assignment = (await service.assignments(actor, role.id))[0]
+        await service.revoke(actor, assignment.id)
+        await service.delete_role(actor, role.id)
+        await session.flush()
+
+        rows = (
+            (
+                await session.execute(
+                    select(AuditLog).where(AuditLog.target_id == role.id).order_by(AuditLog.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [r.action for r in rows] == [
+            "org.role.created",
+            "org.role.updated",
+            "org.role.assigned",
+            "org.role.revoked",
+            "org.role.deleted",
+        ]
+        assert {r.actor_id for r in rows} == {person.id}
+        assert rows[1].audit_metadata["granted"] == [perms.PROJECT_EDIT]
+        assert rows[1].audit_metadata["revoked"] == [perms.PROJECT_VIEW]
+        assert rows[2].audit_metadata["principal"] == target.email

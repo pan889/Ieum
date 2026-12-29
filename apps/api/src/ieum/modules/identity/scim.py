@@ -158,11 +158,24 @@ def parse_patch(body: Any, *, allowed: tuple[str, ...]) -> list[PatchOp]:
     return out
 
 
+#: 자원을 통째로 보낼 때 딸려 오는, 읽기 전용이라 바뀌지 않는 속성.
+_READ_ONLY = ("id", "schemas", "meta")
+
+
 def _spread(op: str, value: Any, *, allowed: tuple[str, ...]) -> list[PatchOp]:
-    """경로 없는 연산을 속성마다 하나씩으로 편다."""
+    """경로 없는 연산을 속성마다 하나씩으로 편다.
+
+    읽기 전용 속성은 건너뛴다. 그룹 이름을 바꾸면서 `{"id":…,"displayName":…}`
+    처럼 자원의 id 를 함께 보내는 IdP 가 있고, 그걸 모르는 경로로 거절하면 이름
+    변경이 통째로 실패한다. 경로로 **직접 지목하면** 여전히 거절한다.
+    """
     if not isinstance(value, dict):
         raise ScimError(400, "경로 없는 연산의 value 는 객체여야 한다", scim_type="invalidSyntax")
-    return [_one(op, key, item, allowed=allowed) for key, item in value.items()]
+    return [
+        _one(op, key, item, allowed=allowed)
+        for key, item in value.items()
+        if key.lower() not in _READ_ONLY
+    ]
 
 
 def _one(op: str, path: str, value: Any, *, allowed: tuple[str, ...]) -> PatchOp:

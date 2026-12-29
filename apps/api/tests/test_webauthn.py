@@ -478,6 +478,56 @@ class TestAuthenticationApi:
         assert refused.status_code == 401, refused.text
         assert refused.json()["error"]["code"] == "auth.webauthn_unknown_credential"
 
+    async def test_a_failed_try_spends_the_challenge_and_is_recorded(
+        self, app_client: httpx.AsyncClient, authenticator: FakeAuthenticator, settings: Settings
+    ) -> None:
+        """실패가 롤백되면 챌린지가 되살아나고, 누가 두드렸는지도 안 남는다.
+
+        코드 입력 제한은 따로다 — 말썽인 패스키가 TOTP 까지 막으면 안 된다.
+        """
+        opened = await self._enrolled(app_client, authenticator)
+        pending = _auth(await _login(app_client))
+        started = await app_client.post(f"{BASE}/auth/mfa/webauthn/verify/start", headers=pending)
+        challenge = json.loads(started.json()["options"])["challenge"]
+        stranger = FakeAuthenticator(rp_id=authenticator.rp_id, origin=authenticator.origin)
+
+        for _ in range(settings.mfa_max_attempts + 1):
+            await app_client.post(
+                f"{BASE}/auth/mfa/webauthn/verify/finish",
+                headers=pending,
+                json={"response": stranger.authenticate(challenge=challenge)},
+            )
+        again = await app_client.post(
+            f"{BASE}/auth/mfa/webauthn/verify/finish",
+            headers=pending,
+            json={"response": authenticator.authenticate(challenge=challenge)},
+        )
+        assert again.status_code != 204
+        assert again.json()["error"]["code"] == "auth.webauthn_no_challenge"
+
+        rows = await app_client.get(f"{BASE}/audit?action=auth.mfa.failed", headers=opened)
+        assert rows.json()["items"][-1]["metadata"] == {
+            "kind": "webauthn",
+            "reason": "auth.webauthn_unknown_credential",
+        }
+        code = await app_client.post(
+            f"{BASE}/auth/mfa/verify", headers=pending, json={"code": "000000"}
+        )
+        assert code.status_code == 422, code.text
+
+    async def test_a_passkey_is_enough_to_issue_an_api_token(
+        self, app_client: httpx.AsyncClient, authenticator: FakeAuthenticator
+    ) -> None:
+        """패스키도 2차 요소다. 인증 앱만 보면 방금 패스키로 확인한 사람이
+        "2단계 인증을 먼저 등록하라" 는 말을 듣는다."""
+        headers = await self._enrolled(app_client, authenticator)
+        issued = await app_client.post(
+            f"{BASE}/tokens",
+            json={"name": "ci", "scopes": ["identity.user.view"]},
+            headers=headers,
+        )
+        assert issued.status_code == 201, issued.text
+
     async def test_another_persons_authenticator_is_refused(
         self,
         app_client: httpx.AsyncClient,

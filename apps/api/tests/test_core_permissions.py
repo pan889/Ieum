@@ -295,3 +295,21 @@ class TestAcl:
 
     def test_empty_acl_short_circuits_query(self) -> None:
         assert Acl(permission=ISSUE_VIEW).is_empty
+
+    async def test_a_tokens_scopes_narrow_the_list_too(self, project_id: UUID) -> None:
+        """단건(`has`)만 스코프를 보고 목록은 안 보면, 사용자 조회만 허락한 토큰이
+        이슈 목록과 검색을 통째로 읽는다."""
+        service = PermissionService(
+            resolver=FakeResolver({Scope.project(project_id): {ISSUE_VIEW, ISSUE_EDIT}})
+        )
+        person = Actor(user_id=new_id(), email="p@example.com")
+        token = Actor(
+            user_id=person.user_id,
+            email=person.email,
+            api_token_id=new_id(),
+            token_scopes=frozenset({ISSUE_EDIT}),
+        )
+        session: Any = None
+        assert not (await service.acl_for(session, person, ISSUE_VIEW)).is_empty
+        assert (await service.acl_for(session, token, ISSUE_VIEW)).is_empty
+        assert not (await service.acl_for(session, token, ISSUE_EDIT)).is_empty

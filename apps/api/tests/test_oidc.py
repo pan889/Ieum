@@ -495,6 +495,95 @@ class TestSsoFlow:
         # 새 계정이 생기지 않았다.
         assert await users.get_by_email("after@corp.example.com") is None
 
+    @pytest.mark.parametrize("linked", [False, True])
+    async def test_an_invited_person_is_activated_by_signing_in(
+        self, session: Any, settings: Settings, fake_idp: dict[str, Any], linked: bool
+    ) -> None:
+        """초대 링크가 증명하려던 것을 IdP 가 이미 증명했다.
+
+        활성화하지 않던 때는 "로그인 성공" 이 감사에 남고 토큰까지 나간 뒤 모든
+        요청이 401 이라, 초대 메일 대신 SSO 단추를 누른 사람이 로그인 화면을
+        맴돌았다. 남은 초대장은 죽는다.
+        """
+        from ieum.modules.identity.models import User, UserIdentity
+        from ieum.modules.identity.service import AuthService
+
+        provider = await self._provider(session, settings, fake_idp)
+        email = f"invited-{linked}@corp.example.com".lower()
+        person = User(email=email, display_name="I", status="invited", invite_generation=3)
+        session.add(person)
+        await session.flush()
+        if linked:
+            session.add(UserIdentity(provider_id=provider.id, user_id=person.id, subject="inv"))
+            await session.flush()
+        claims = self._claims(sub="inv", email=email)
+        service, state = await self._login(session, settings, provider, claims)
+        fake_idp["claims"] = claims
+
+        issued = await service.complete(code="c", state=state)
+        await session.flush()
+        await AuthService(session, settings).authenticate_access_token(issued.access_token)
+        assert (person.status, person.invite_generation) == ("active", 4)
+
+    async def test_a_suspended_person_is_refused_before_anything_is_written(
+        self, session: Any, settings: Settings, fake_idp: dict[str, Any]
+    ) -> None:
+        from sqlalchemy import func, select
+
+        from ieum.modules.identity.models import AuditLog, GroupMember, User, UserIdentity
+
+        provider = await self._provider(session, settings, fake_idp)
+        person = User(email="off@corp.example.com", display_name="Off", status="suspended")
+        session.add(person)
+        await session.flush()
+        claims = self._claims(sub="off", email=person.email, groups=["red"])
+        service, state = await self._login(session, settings, provider, claims)
+        fake_idp["claims"] = claims
+
+        with pytest.raises(AuthenticationError) as exc:
+            await service.complete(code="c", state=state)
+        assert exc.value.code == "auth.sso_account_suspended"
+        await session.flush()
+        for column in (UserIdentity.user_id, GroupMember.user_id, AuditLog.actor_id):
+            count = select(func.count()).where(column == person.id)
+            assert (await session.execute(count)).scalar_one() == 0
+
+    async def test_the_same_group_twice_in_the_claim_is_one_membership(
+        self, session: Any, settings: Settings, fake_idp: dict[str, Any]
+    ) -> None:
+        """두 번 넣으면 유일 제약에 걸려 그 사람은 로그인할 때마다 500 이었다."""
+        from ieum.modules.identity.repository import UserRepository
+
+        provider = await self._provider(session, settings, fake_idp)
+        claims = self._claims(sub="twice", email="twice@corp.example.com", groups=["dev", "dev"])
+        service, state = await self._login(session, settings, provider, claims)
+        fake_idp["claims"] = claims
+        await service.complete(code="c", state=state)
+        await session.flush()
+
+        users = UserRepository(session)
+        user = await users.get_by_email("twice@corp.example.com")
+        assert user is not None
+        assert len(await users.group_ids_for(user.id)) == 1
+
+    async def test_an_email_already_taken_is_said_plainly(
+        self, session: Any, settings: Settings, fake_idp: dict[str, Any]
+    ) -> None:
+        """이메일로 잇지 않는 IdP 인데 그 주소의 계정이 이미 있다. 이을 수도 새로
+        만들 수도 없다 — 500 이 아니라 이유를 말한다."""
+        from ieum.modules.identity.models import User
+
+        provider = await self._provider(session, settings, fake_idp, link_verified_email=False)
+        session.add(User(email="here@corp.example.com", display_name="Here", status="active"))
+        await session.flush()
+        claims = self._claims(sub="new", email="here@corp.example.com")
+        service, state = await self._login(session, settings, provider, claims)
+        fake_idp["claims"] = claims
+
+        with pytest.raises(AuthenticationError) as exc:
+            await service.complete(code="c", state=state)
+        assert exc.value.code == "auth.sso_email_taken"
+
     async def test_email_domain_routes_to_the_provider(
         self, session: Any, settings: Settings, fake_idp: dict[str, Any]
     ) -> None:

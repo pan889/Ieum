@@ -6,9 +6,11 @@ from collections.abc import Sequence
 from uuid import UUID
 
 from sqlalchemy import Select, delete, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ieum.core.context import Actor
+from ieum.core.ids import new_id
 from ieum.core.pagination import Page, PageRequest, cursor_field, text
 from ieum.core.permissions import Acl, Scope, ScopeKind
 from ieum.modules.org.models import (
@@ -150,6 +152,46 @@ class RoleRepository:
         self._s.add(row)
         return row
 
+    async def assign_once(
+        self,
+        *,
+        role_id: UUID,
+        scope: Scope,
+        principal_kind: str,
+        principal_id: UUID,
+    ) -> tuple[RoleAssignment, bool]:
+        """할당 행과 **이번에 새로 만들었는지.** 이미 있으면 그 행을 준다.
+
+        한 문장으로 판단한다. 먼저 찾아보고 넣으면 두 번 누른 요청이 둘 다
+        "없다" 를 보고, 늦은 쪽이 유일 제약에 걸려 500 이 된다.
+        """
+        key = {
+            "role_id": role_id,
+            "scope_kind": scope.kind.value,
+            "scope_id": scope.id,
+            "principal_kind": principal_kind,
+            "principal_id": principal_id,
+        }
+        inserted = (
+            await self._s.execute(
+                pg_insert(RoleAssignment)
+                .values(id=new_id(), **key)
+                .on_conflict_do_nothing(constraint="uq_role_assignment_unique")
+                .returning(RoleAssignment.id)
+            )
+        ).scalar_one_or_none()
+        row = (
+            await self._s.execute(
+                select(RoleAssignment).where(
+                    *(
+                        getattr(RoleAssignment, column).is_not_distinct_from(value)
+                        for column, value in key.items()
+                    )
+                )
+            )
+        ).scalar_one()
+        return row, inserted is not None
+
     async def list_all(self) -> list[Role]:
         return list((await self._s.execute(select(Role).order_by(Role.name))).scalars().all())
 
@@ -166,6 +208,14 @@ class RoleRepository:
         for role_id, permission in rows:
             grants.setdefault(role_id, []).append(permission)
         return grants
+
+    async def grants_of(self, role_id: UUID) -> list[str]:
+        stmt = (
+            select(PermissionGrant.permission)
+            .where(PermissionGrant.role_id == role_id)
+            .order_by(PermissionGrant.permission)
+        )
+        return list((await self._s.execute(stmt)).scalars().all())
 
     async def assignment_counts(self) -> dict[UUID, int]:
         rows = (

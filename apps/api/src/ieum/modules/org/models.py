@@ -124,6 +124,10 @@ class RoleAssignment(Entity):
             "principal_kind",
             "principal_id",
             name="uq_role_assignment_unique",
+            # 전역 할당은 `scope_id` 가 비어 있다. 이게 없으면 NULL 끼리 서로
+            # 다르다고 보아 같은 전역 역할이 두 번 들어가고, 하나를 회수해도
+            # 권한이 남는다.
+            postgresql_nulls_not_distinct=True,
         ),
         # 권한 평가의 주 경로. 주체 집합으로 한 번에 조회한다.
         Index("ix_role_assignment_principal", "principal_kind", "principal_id"),
