@@ -32,9 +32,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.websockets import WebSocketDisconnect
 
 from ieum.config import Settings
+from ieum.core.crypto import hash_token
 from ieum.core.ids import new_id
 from ieum.core.permissions import PermissionService, Scope, set_permission_service
-from ieum.modules.identity.models import User
+from ieum.modules.identity.models import ApiToken, User
 from ieum.modules.org.repository import OrgPermissionResolver
 from ieum.modules.wiki import collab, collab_router
 from ieum.modules.wiki import permissions as wiki_perms
@@ -144,6 +145,52 @@ class TestTheTicket:
         assert holder is not None
         assert str(holder[0]) == first["id"]
         assert str(holder[0]) != second["id"]
+
+
+class TestSavingFromAScript:
+    """**API 토큰으로 고친 본문은 방에도 들어간다.**
+
+    스크립트의 본문은 방을 거치지 않는다. 방을 그대로 두면 다음에 편집기를 연
+    사람이 옛 본문을 보고, 저장하면 스크립트가 고친 것이 되돌아간다.
+    """
+
+    async def test_only_a_token_save_reaches_the_room(
+        self, app_client: httpx.AsyncClient, engine: object
+    ) -> None:
+        headers = await _auth(app_client)
+        page = await _page_over_api(app_client, headers)
+        url = f"{BASE}/pages/{page['id']}"
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[call-overload]
+        secret = f"ieum_pat_{secrets.token_urlsafe(24)}"
+        async with factory() as session:
+            admin = await session.scalar(select(User).where(User.email == ADMIN_EMAIL))
+            session.add(
+                ApiToken(
+                    user_id=admin.id,
+                    name="script",
+                    token_hash=hash_token(secret),
+                    scopes=[wiki_perms.PAGE_VIEW, wiki_perms.PAGE_EDIT],
+                )
+            )
+            await session.commit()
+
+        async def in_the_room() -> str:
+            async with factory() as session:
+                return collab.text_of(await collab.load_or_seed(session, UUID(page["id"])))
+
+        assert await in_the_room() == "처음 본문"
+        r = await app_client.patch(
+            url,
+            json={"body": "스크립트가 고친 본문"},
+            headers={"Authorization": f"Bearer {secret}"},
+        )
+        assert r.status_code == 200, r.text
+        assert await in_the_room() == "스크립트가 고친 본문"
+
+        # 화면의 저장은 방의 글이다. 다시 넣으면 방이 스냅샷을 남길 때 두 벌이 된다.
+        r = await app_client.patch(url, json={"body": "화면에서 저장"}, headers=headers)
+        assert r.status_code == 200, r.text
+        assert await in_the_room() == "스크립트가 고친 본문"
 
 
 class TestAdmission:

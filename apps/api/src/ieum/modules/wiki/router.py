@@ -404,6 +404,10 @@ async def update_page(
         message=body.message,
         publish=body.publish,
         expected_version=_parse_if_match(if_match),
+        # API 토큰으로 고치는 것은 스크립트다. 본문이 편집하는 방에서 온 것이
+        # 아니므로 방에도 넣어 준다 — 안 넣으면 다음에 편집기를 연 사람이 옛
+        # 본문을 보고 저장해 되돌린다. 화면의 저장은 방의 글이라 넣으면 안 된다.
+        align_room=actor.api_token_id is not None,
     )
     await session.commit()
     return _page(view)

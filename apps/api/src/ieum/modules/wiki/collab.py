@@ -98,6 +98,13 @@ SNAPSHOT_SECONDS = 3.0
 #: 메모리와 팬아웃을 통째로 먹는 것을 막는다.
 MAX_CLIENTS = 30
 
+#: Redis 구독이 끊기면 이만큼 쉬고 다시 건다.
+RECONNECT_SECONDS = 2.0
+
+#: 닫을 때의 저장은 뒤가 없다. DB 가 잠깐 끊긴 것이면 이 안에 돌아온다.
+CLOSING_SAVE_TRIES = 5
+CLOSING_SAVE_WAIT_SECONDS = 1.0
+
 
 #: **프로세스 사이에서만 쓰는 신호.** "방이 새로 생겼다, 누구 있나요?"
 #:
@@ -368,6 +375,10 @@ class Room:
         self._saver: asyncio.Task[None] | None = None
         self._save: Callable[[Merge, UUID | None], Awaitable[None]] | None = None
         self._last_editor: UUID | None = None
+        #: 구독이 끊겨 있는가. 끊긴 동안 같은 줄을 계속 남기지 않으려고 든다.
+        self._cut_off = False
+        #: 다른 프로세스로 못 던진 것이 있는가.
+        self._unsent = False
 
     # ── 생명주기 ────────────────────────────────────────────────
 
@@ -379,14 +390,28 @@ class Room:
     async def stop(self) -> None:
         """마지막 사람이 나가면 닫는다. **닫기 전에 한 번 저장한다** — 안 하면
         마지막 몇 초의 편집이 사라진다."""
-        for task in (self._pump, self._saver):
-            if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-        if self._dirty:
-            await self._flush()
-        self._doc.unobserve(self._subscription)
+        tasks = [task for task in (self._pump, self._saver) if task is not None]
+        for task in tasks:
+            task.cancel()
+        # 태스크가 무엇으로 끝났든 **저장은 한다.**
+        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await self._flush_before_closing()
+        finally:
+            self._doc.unobserve(self._subscription)
+
+    async def _flush_before_closing(self) -> None:
+        if not self._dirty:
+            return
+        for tries in range(1, CLOSING_SAVE_TRIES + 1):
+            try:
+                await self._flush()
+                return
+            except Exception:
+                if tries == CLOSING_SAVE_TRIES:
+                    logger.exception("collab.closing_save_failed", page_id=str(self.page_id))
+                    raise
+                await asyncio.sleep(CLOSING_SAVE_WAIT_SECONDS)
 
     # ── 클라이언트 ──────────────────────────────────────────────
 
@@ -461,13 +486,28 @@ class Room:
         타스크마다 "Task exception was never retrieved" 를 찍어 로그를
         메운다. 그러면 정작 봐야 할 줄이 묻힌다.
 
-        잃는 것은 다른 프로세스와의 동기화이고, 그건 다음 업데이트에 따라온다
-        (CRDT 는 순서를 안 따진다).
+        잃는 것은 다른 프로세스와의 동기화다. 다음 업데이트에는 **그 편집만**
+        실리므로 저절로 따라오지 않는다 — 못 던졌다고 적어 두고 `_save_loop` 가
+        문서 전체를 다시 내놓는다.
         """
-        with contextlib.suppress(Exception):
+        try:
             await self._redis.publish(channel_for(self.page_id), message)
+        except Exception:
+            self._unsent = True
 
     async def _listen(self) -> None:
+        """채널을 듣는다. **끊기면 다시 건다** — 여기서 끝나면 이 방은 닫힐
+        때까지 다른 프로세스의 편집을 못 받는다."""
+        while True:
+            try:
+                await self._subscribe()
+            except Exception as exc:
+                if not self._cut_off:
+                    logger.warning("collab.redis_lost", page_id=str(self.page_id), error=str(exc))
+                self._cut_off = True
+            await asyncio.sleep(RECONNECT_SECONDS)
+
+    async def _subscribe(self) -> None:
         pubsub = self._redis.pubsub()
         await pubsub.subscribe(channel_for(self.page_id))
         try:
@@ -484,7 +524,8 @@ class Room:
                 await pubsub.aclose()  # type: ignore[no-untyped-call]
 
     async def _greet(self) -> None:
-        """구독이 막 걸렸다. 서로가 놓친 것을 맞춘다."""
+        """구독이 막 걸렸다(다시 걸린 것도 같다). 서로가 놓친 것을 맞춘다."""
+        self._cut_off = False
         await self._publish(HELLO)
         # **그리고 문서를 달라고 한다.** 이 방은 DB 스냅샷에서 출발하는데,
         # 스냅샷은 다른 프로세스가 **아직 저장하지 않은 편집**을 모른다(저장은
@@ -498,6 +539,9 @@ class Room:
         # **내 것도 내놓는다.** 묻기만 하면 받는 쪽은 나뿐이다: 내 구독이 걸리기
         # 전에 이 방에 친 글과, 그 사이에 나온 남의 물음은 아무도 못 들었다.
         # 이미 아는 업데이트는 받는 쪽에서 아무 일도 안 한다.
+        await self._offer_document()
+
+    async def _offer_document(self) -> None:
         await self._publish(_sync_update(self._doc.get_update()))
 
     def _apply_remote(self, message: bytes) -> None:
@@ -542,18 +586,32 @@ class Room:
     async def _save_loop(self) -> None:
         while True:
             await asyncio.sleep(SNAPSHOT_SECONDS)
+            if self._unsent:
+                self._unsent = False
+                await self._offer_document()
             now = asyncio.get_running_loop().time()
             if not self._dirty:
                 continue
             if now - self._last_saved >= SNAPSHOT_SECONDS:
-                await self._flush()
+                try:
+                    await self._flush()
+                except Exception:
+                    # 여기서 끝나면 DB 가 돌아와도 이 방은 다시는 저장하지
+                    # 않는다. `_flush` 가 표시를 되돌렸으니 다음 차례에 또 한다.
+                    logger.exception("collab.save_failed", page_id=str(self.page_id))
 
     async def _flush(self) -> None:
         if self._save is None:  # pragma: no cover - start() 전에 부를 일이 없다
             return
         self._dirty = False
         self._last_saved = asyncio.get_running_loop().time()
-        await self._save(self._merge, self._last_editor)
+        try:
+            await self._save(self._merge, self._last_editor)
+        except BaseException:
+            # 저장 도중 취소돼도(`stop`) 못 남긴 것이다. 표시를 지운 채로 두면
+            # 닫을 때 "저장할 것 없음" 으로 지나간다.
+            self._dirty = True
+            raise
 
     def _merge(self, stored: bytes | None) -> bytes:
         """저장된 상태를 **먼저 합치고** 내 문서 전체를 내놓는다.

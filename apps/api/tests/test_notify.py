@@ -548,8 +548,10 @@ class TestWatch:
         target = new_id()
 
         await subscribe(session, user, "issue", target)
+        await session.flush()
         assert await service.is_watching(actor, "issue", target) is True
         assert await service.unwatch(actor, "issue", target) is True
+        await session.flush()
         assert await service.is_watching(actor, "issue", target) is False
 
     async def test_invalid_target_rejected(
@@ -744,6 +746,7 @@ class TestWatchNeedsAccess:
         service = WatchService(session)
 
         assert await service.watch(actor, "project", project.id, permissions=permissions) is True
+        await session.flush()
         # 두 번째는 False 지만 에러는 아니다. 중복 요청이 에러면 UI 가 번거롭다.
         assert await service.watch(actor, "project", project.id, permissions=permissions) is False
         assert await service.is_watching(actor, "project", project.id) is True

@@ -82,8 +82,8 @@ class PageRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._s = session
 
-    async def get(self, page_id: UUID) -> Page | None:
-        return await self._s.get(Page, page_id)
+    async def get(self, page_id: UUID, *, fresh: bool = False) -> Page | None:
+        return await self._s.get(Page, page_id, populate_existing=fresh)
 
     async def lock_tree(self, space_id: UUID) -> None:
         """이 스페이스의 트리를 바꾸는 일을 **트랜잭션이 끝날 때까지** 혼자 한다.

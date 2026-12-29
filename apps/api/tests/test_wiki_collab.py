@@ -324,9 +324,9 @@ class TestTheRoom:
         """
         page = await _page(session, "")
         state = await collab.load_or_seed(session, page.id)
-        async with _slow_to_subscribe(0.7) as sluggish:
-            first = collab.Room(page.id, state, sluggish if slow == "first" else redis)
-            late = collab.Room(page.id, state, sluggish if slow == "late" else redis)
+        async with _between(subscribe_delay=0.7) as wire:
+            first = collab.Room(page.id, state, wire.client if slow == "first" else redis)
+            late = collab.Room(page.id, state, wire.client if slow == "late" else redis)
             try:
                 await first.start(_noop_save)
                 await asyncio.sleep(0.2)
@@ -427,6 +427,142 @@ class TestWhenRedisIsGone:
             await room.stop()
             await dead.aclose()
 
+    async def test_it_comes_back_and_catches_up(self, session: AsyncSession) -> None:
+        """**끊겼다 돌아오면 다시 잇는다.** 듣는 태스크가 한 번의 끊김에 끝나면
+        두 프로세스의 사람들은 방이 닫힐 때까지 서로의 글을 못 본다. 끊긴 동안
+        친 글도 오가야 한다 — pub/sub 은 과거를 주지 않는다."""
+        page = await _page(session, "")
+        state = await collab.load_or_seed(session, page.id)
+        async with _between() as wire:
+            left = collab.Room(page.id, state, wire.client)
+            right = collab.Room(page.id, state, wire.client)
+            await left.start(_noop_save)
+            await right.start(_noop_save)
+            try:
+                a = Listener((await _user(session)).id)
+                await left.handle(a.client, _typed("끊기기 전"))
+                assert await _until(lambda: "끊기기 전" in right.body())
+
+                await wire.cut()
+                await left.handle(a.client, _typed("끊긴 동안"))
+                await right.handle(a.client, _typed("저쪽에서도"))
+                await asyncio.sleep(0.1)
+                assert left.body() != right.body()
+
+                await wire.mend()
+                assert await _until(lambda: left.body() == right.body(), within=10)
+                assert "끊긴 동안" in left.body() and "저쪽에서도" in left.body()
+            finally:
+                await left.stop()
+                await right.stop()
+
+    async def test_an_edit_that_could_not_be_sent_is_offered_again(
+        self, session: AsyncSession, redis: Redis, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """듣는 쪽은 멀쩡한데 던지기만 한 번 실패한 경우. 다음 편집에는 그
+        편집만 실리므로 저절로 메워지지 않는다."""
+        monkeypatch.setattr(collab, "SNAPSHOT_SECONDS", 0.1)
+        page = await _page(session, "")
+        state = await collab.load_or_seed(session, page.id)
+        flaky: Redis = redis_from_url(REDIS_URL)  # type: ignore[no-untyped-call]
+        left = collab.Room(page.id, state, flaky)
+        right = collab.Room(page.id, state, redis)
+        await left.start(_noop_save)
+        await right.start(_noop_save)
+        try:
+            a = Listener((await _user(session)).id)
+            await left.handle(a.client, _typed("첫 줄"))
+            assert await _until(lambda: "첫 줄" in right.body())
+
+            real, failures = flaky.publish, 0
+
+            async def once(channel: str, message: bytes) -> int:
+                nonlocal failures
+                if failures == 0:
+                    failures = 1
+                    raise ConnectionError("끊겼다")
+                return await real(channel, message)
+
+            monkeypatch.setattr(flaky, "publish", once)
+            await left.handle(a.client, _typed("못 간 줄"))
+            assert await _until(lambda: "못 간 줄" in right.body())
+            assert failures == 1
+        finally:
+            await left.stop()
+            await right.stop()
+            await flaky.aclose()
+
+
+class TestWhenTheDatabaseBlinks:
+    """DB 가 잠깐 끊겨도 공유 초안을 잃지 않는다."""
+
+    async def _room(self, session: AsyncSession, redis: Redis) -> tuple[collab.Room, Listener]:
+        page = await _page(session, "")
+        room = collab.Room(page.id, await collab.load_or_seed(session, page.id), redis)
+        return room, Listener((await _user(session)).id)
+
+    async def test_the_next_snapshot_still_happens(
+        self, session: AsyncSession, redis: Redis, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(collab, "SNAPSHOT_SECONDS", 0.05)
+        room, writer = await self._room(session, redis)
+        calls, saved = 0, []
+
+        async def save(merge: collab.Merge, who: UUID | None) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ConnectionError("DB 가 끊겼다")
+            saved.append(collab.text_of(merge(None)))
+
+        await room.start(save)
+        try:
+            await room.handle(writer.client, _typed("한 줄"))
+            # 새로 치지 않아도 다시 저장한다.
+            assert await _until(lambda: saved == ["한 줄"])
+        finally:
+            await room.stop()
+
+    async def test_closing_tries_again(
+        self, session: AsyncSession, redis: Redis, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(collab, "CLOSING_SAVE_WAIT_SECONDS", 0.01)
+        room, writer = await self._room(session, redis)
+        calls, saved = 0, []
+
+        async def save(merge: collab.Merge, who: UUID | None) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ConnectionError("DB 가 끊겼다")
+            saved.append(collab.text_of(merge(None)))
+
+        await room.start(save)
+        await room.handle(writer.client, _typed("마지막 줄"))
+        await room.stop()
+        assert saved == ["마지막 줄"]
+
+    async def test_a_save_cut_short_by_closing_is_done_again(
+        self, session: AsyncSession, redis: Redis, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """저장하는 도중에 마지막 사람이 나갔다. 취소된 저장은 저장이 아니다."""
+        monkeypatch.setattr(collab, "SNAPSHOT_SECONDS", 0.05)
+        room, writer = await self._room(session, redis)
+        begun, saved = 0, []
+
+        async def save(merge: collab.Merge, who: UUID | None) -> None:
+            nonlocal begun
+            begun += 1
+            if begun == 1:
+                await asyncio.sleep(60)
+            saved.append(collab.text_of(merge(None)))
+
+        await room.start(save)
+        await room.handle(writer.client, _typed("나가면서 친 줄"))
+        assert await _until(lambda: begun == 1)
+        await room.stop()
+        assert saved == ["나가면서 친 줄"]
+
 
 class TestSnapshots:
     async def test_it_saves_the_state_not_a_version(self, session: AsyncSession) -> None:
@@ -511,33 +647,57 @@ async def _until(condition: Callable[[], bool], *, within: float = 5.0) -> bool:
     return True
 
 
-@contextlib.asynccontextmanager
-async def _slow_to_subscribe(delay: float) -> AsyncIterator[Redis]:
-    """진짜 Redis 앞에 서서 **구독 명령만** 늦게 넘기는 중계."""
+class _Wire:
+    """진짜 Redis 앞에 선 중계. 끊고 다시 이을 수 있고, 구독만 늦출 수도 있다."""
 
-    async def relay(
-        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, wait: bool
+    client: Redis
+
+    def __init__(self, subscribe_delay: float) -> None:
+        self._delay = subscribe_delay
+        self._port = 0
+        self._open: set[asyncio.StreamWriter] = set()
+
+    async def mend(self) -> None:
+        self._server = await asyncio.start_server(self._serve, "127.0.0.1", self._port)
+        self._port = self._server.sockets[0].getsockname()[1]
+        self.client = getattr(self, "client", None) or redis_from_url(
+            f"redis://127.0.0.1:{self._port}/0"
+        )
+
+    async def cut(self) -> None:
+        self._server.close()
+        for writer in list(self._open):
+            writer.close()
+
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        there, back = await asyncio.open_connection("127.0.0.1", 6379)
+        self._open |= {writer, back}
+        await asyncio.gather(
+            self._relay(reader, back, delay=self._delay), self._relay(there, writer, delay=0)
+        )
+
+    async def _relay(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, delay: float
     ) -> None:
         with contextlib.suppress(OSError):
             while chunk := await reader.read(65536):
-                if wait and b"SUBSCRIBE" in chunk:
+                if delay and b"SUBSCRIBE" in chunk:
                     await asyncio.sleep(delay)
                 writer.write(chunk)
                 await writer.drain()
         writer.close()
+        self._open.discard(writer)
 
-    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        there, back = await asyncio.open_connection("127.0.0.1", 6379)
-        await asyncio.gather(relay(reader, back, wait=True), relay(there, writer, wait=False))
 
-    server = await asyncio.start_server(serve, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    client: Redis = redis_from_url(f"redis://127.0.0.1:{port}/0")  # type: ignore[no-untyped-call]
+@contextlib.asynccontextmanager
+async def _between(*, subscribe_delay: float = 0) -> AsyncIterator[_Wire]:
+    wire = _Wire(subscribe_delay)
+    await wire.mend()
     try:
-        yield client
+        yield wire
     finally:
-        await client.aclose()
-        server.close()
+        await wire.client.aclose()
+        await wire.cut()
 
 
 class TestSplice:

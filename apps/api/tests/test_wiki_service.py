@@ -13,8 +13,8 @@ from uuid import UUID
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ieum.core.attachments import Attachment, AttachmentService
 from ieum.core.context import Actor
@@ -38,7 +38,7 @@ from ieum.modules.org.repository import OrgPermissionResolver, RoleRepository
 from ieum.modules.wiki import attachments as wiki_attachments
 from ieum.modules.wiki import permissions as perms
 from ieum.modules.wiki import service as service_module
-from ieum.modules.wiki.models import Space
+from ieum.modules.wiki.models import Page, Space
 from ieum.modules.wiki.portable import SKIPPED_MANIFEST
 from ieum.modules.wiki.service import (
     NewPage,
@@ -680,6 +680,103 @@ class TestConcurrentMoves:
                 await cleanup.execute(delete(Role).where(Role.id == role.id))
                 await cleanup.execute(delete(User).where(User.id == mover.id))
                 await cleanup.commit()
+
+
+class TestCreatingWhileTheTreeMoves:
+    """**만들기도 이동과 줄을 선다.** 부모의 옛 경로로 만들어진 문서는 부모가
+    제한된 가지로 옮겨 가도 옛 자리에 남아, 제한이 안 걸린 채 모두에게 보였다."""
+
+    @pytest_asyncio.fixture
+    async def committed(
+        self, engine: object, permissions: PermissionService
+    ) -> AsyncIterator[tuple[async_sessionmaker[AsyncSession], Actor, Space]]:
+        """두 트랜잭션이 필요하므로 진짜로 커밋하고 끝나면 치운다."""
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[call-overload]
+        async with factory() as setup:
+            writer = User(email=f"w-{new_id()}@example.com", display_name="W", status="active")
+            room = Space(key=f"C{new_id().hex[-6:].upper()}", name="Creates")
+            setup.add_all([writer, room])
+            await setup.flush()
+            role = await grant(
+                setup,
+                principal_id=writer.id,
+                permissions_granted=(
+                    perms.PAGE_VIEW,
+                    perms.PAGE_CREATE,
+                    perms.PAGE_EDIT,
+                    perms.PAGE_MOVE,
+                    perms.PAGE_DELETE,
+                    perms.PAGE_RESTRICT,
+                ),
+                scope=Scope.space(room.id),
+            )
+            await setup.commit()
+        try:
+            yield factory, actor_for(writer), room
+        finally:
+            async with factory() as cleanup:
+                await cleanup.execute(delete(Space).where(Space.id == room.id))
+                await cleanup.execute(delete(Role).where(Role.id == role.id))
+                await cleanup.execute(delete(User).where(User.id == writer.id))
+                await cleanup.commit()
+
+    @pytest.mark.integration
+    async def test_the_child_lands_under_the_moved_parent(
+        self,
+        committed: tuple[async_sessionmaker[AsyncSession], Actor, Space],
+        permissions: PermissionService,
+    ) -> None:
+        factory, actor, room = committed
+        async with factory() as setup:
+            service = PageService(setup, permissions)
+            parent = (await service.create(actor, NewPage(space_id=room.id, title="A"))).page
+            vault = (await service.create(actor, NewPage(space_id=room.id, title="Vault"))).page
+            await setup.commit()
+
+        async with factory() as mover, factory() as maker:
+            # 만드는 쪽 세션은 옮기기 전의 부모를 이미 들고 있다.
+            assert (await maker.get(Page, parent.id)) is not None
+            await PageService(mover, permissions).move(actor, parent.id, new_parent_id=vault.id)
+            making = asyncio.create_task(
+                PageService(maker, permissions).create(
+                    actor, NewPage(space_id=room.id, title="Child", parent_id=parent.id)
+                )
+            )
+            await asyncio.wait({making}, timeout=0.5)
+            await mover.commit()
+            child = (await making).page
+            await maker.commit()
+        assert child.path == "vault/a/child"
+
+    @pytest.mark.integration
+    async def test_nothing_is_made_under_a_parent_that_just_went_to_the_trash(
+        self,
+        committed: tuple[async_sessionmaker[AsyncSession], Actor, Space],
+        permissions: PermissionService,
+    ) -> None:
+        factory, actor, room = committed
+        async with factory() as setup:
+            parent = (
+                await PageService(setup, permissions).create(
+                    actor, NewPage(space_id=room.id, title="A")
+                )
+            ).page
+            await setup.commit()
+
+        async with factory() as remover, factory() as maker:
+            assert (await maker.get(Page, parent.id)) is not None
+            await PageService(remover, permissions).archive(actor, parent.id)
+            making = asyncio.create_task(
+                PageService(maker, permissions).create(
+                    actor, NewPage(space_id=room.id, title="Child", parent_id=parent.id)
+                )
+            )
+            await asyncio.wait({making}, timeout=0.5)
+            await remover.commit()
+            with pytest.raises(ValidationError) as exc:
+                await making
+            await maker.rollback()
+        assert exc.value.code == "wiki.parent_not_found"
 
 
 class TestRestrictions:
@@ -1712,6 +1809,42 @@ class TestCopyKeepsRestrictions:
         copied = await service.copy(actor, secret.page.id, new_parent_id=None)
         with pytest.raises(PermissionDeniedError):
             await service.get(actor_for(other), copied.page.id)
+
+    async def test_the_copy_does_not_mention_someone_who_cannot_open_it(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        user: User,
+        other: User,
+        space: Space,
+    ) -> None:
+        """사본을 만든 **뒤에** 제한을 걸었더니, 그 사이에 나간 알림이 못 보는
+        사람에게 문서 제목을 보여 줬다."""
+        actor = await full_access(session, user, space)
+        await grant(
+            session,
+            principal_id=other.id,
+            permissions_granted=(perms.PAGE_VIEW,),
+            scope=Scope.space(space.id),
+        )
+        service = PageService(session, permissions)
+        secret = await service.create(
+            actor, NewPage(space_id=space.id, title="비밀 계획", publish=True)
+        )
+        await service.set_restrictions(
+            actor, secret.page.id, mode="view", principals=[("user", user.id)]
+        )
+        await service.update(actor, secret.page.id, body=f"검토자 [@Other](user:{other.id})")
+
+        copied = await service.copy(actor, secret.page.id, new_parent_id=None)
+        await session.flush()
+
+        event = (
+            await session.execute(
+                select(OutboxEvent).where(OutboxEvent.aggregate_id == copied.page.id)
+            )
+        ).scalar_one()
+        assert event.payload["mentioned_ids"] == []
 
     async def test_children_keep_their_own_restrictions_too(
         self,

@@ -78,6 +78,20 @@ def check_shape(url: str) -> None:
         raise ValidationError(
             "URL 의 포트가 올바르지 않다.", code="notify.invalid_webhook_url"
         ) from exc
+    try:
+        _ascii_host(parts.hostname)
+    except UnicodeError as exc:  # "http://a..b/", 64자를 넘는 이름
+        raise ValidationError(
+            "URL 의 호스트가 올바르지 않다.", code="notify.invalid_webhook_url"
+        ) from exc
+
+
+def _ascii_host(host: str) -> str:
+    """전선에 나가는 모양의 호스트. 한글 도메인은 퓨니코드가 된다.
+
+    이름이 될 수 없는 것에는 `UnicodeError` 를 낸다.
+    """
+    return host if ":" in host else host.encode("idna").decode("ascii")
 
 
 def is_public(raw: str) -> bool:
@@ -106,15 +120,25 @@ async def pin(url: str, *, allow_private: bool) -> PinnedTarget:
     if not host:
         raise BlockedTargetError("URL 에 호스트가 없다")
     port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        name = _ascii_host(host)
+    except UnicodeError as exc:
+        raise BlockedTargetError(f"호스트 이름이 올바르지 않다: {exc}") from exc
+    # 주소에 적힌 계정(`user:pass@`)은 이름이 아니다. `Host` 에 실으면 비밀번호가
+    # 받는 쪽의 접근 로그에 남는다. 인증으로 쓰이도록 URL 쪽에만 남긴다.
+    account = parts.netloc.rpartition("@")[0]
+    host_header = f"[{name}]" if ":" in name else name
+    if parts.port is not None:
+        host_header = f"{host_header}:{parts.port}"
 
     if allow_private:
         # 사내망에만 있는 수신처로 보내야 하는 설치본이 있다. 끄는 것은
         # **설정으로만** 되고, 기본은 막는 쪽이다.
-        return PinnedTarget(url=url, host_header=parts.netloc, sni_hostname=host)
+        return PinnedTarget(url=url, host_header=host_header, sni_hostname=name)
 
     loop = asyncio.get_running_loop()
     try:
-        infos = await loop.getaddrinfo(host, port, type=1)  # SOCK_STREAM
+        infos = await loop.getaddrinfo(name, port, type=1)  # SOCK_STREAM
     except OSError as exc:
         raise BlockedTargetError(f"주소를 풀 수 없다: {exc}") from exc
     if not infos:
@@ -127,8 +151,9 @@ async def pin(url: str, *, allow_private: bool) -> PinnedTarget:
 
     chosen = addresses[0]
     literal = f"[{chosen}]" if ":" in chosen else chosen
-    pinned = urlunsplit((parts.scheme, f"{literal}:{port}", parts.path, parts.query, ""))
-    return PinnedTarget(url=pinned, host_header=parts.netloc, sni_hostname=host)
+    netloc = f"{account}@{literal}:{port}" if account else f"{literal}:{port}"
+    pinned = urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
+    return PinnedTarget(url=pinned, host_header=host_header, sni_hostname=name)
 
 
 __all__ = [
