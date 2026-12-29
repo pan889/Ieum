@@ -254,7 +254,7 @@ function Bars({
                               ? 'bg-danger/20'
                               : row.state_category === 'done'
                                 ? 'bg-success/30'
-                                : 'bg-accent/30',
+                                : 'bg-progress/30',
                           // 잘린 쪽 모서리를 펴서 "이어진다" 를 보이게 한다.
                           bar.clippedLeft ? 'rounded-l-none' : '',
                           bar.clippedRight ? 'rounded-r-none' : '',

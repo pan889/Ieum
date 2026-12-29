@@ -60,20 +60,31 @@ export function MfaEnrollScreen() {
     onSuccess: (result) => { setBackupCodes(result.codes); },
   })
 
+  const steps = (current: number) => ({
+    labels: [
+      t('auth:enroll.stepChoose'),
+      t('auth:enroll.stepRegister'),
+      t('auth:backupCodes.title'),
+    ],
+    current,
+  })
+
   if (backupCodes) {
     return (
       <AuthLayout
         title={t('auth:backupCodes.title')}
         subtitle={t('auth:backupCodes.description')}
+        symbol="shield"
+        steps={steps(2)}
       >
         <ul className="grid grid-cols-2 gap-2 font-mono text-sm">
           {backupCodes.map((backupCode) => (
-            <li key={backupCode} className="rounded border border-border px-2 py-1.5">
+            <li key={backupCode} className="rounded-md bg-sunken px-3 py-2.5 text-center">
               {backupCode}
             </li>
           ))}
         </ul>
-        <Button className="mt-6 w-full" onClick={() => { setStage('authenticated'); }}>
+        <Button size="lg" className="mt-6 w-full" onClick={() => { setStage('authenticated'); }}>
           {t('common:action.confirm')}
         </Button>
       </AuthLayout>
@@ -82,16 +93,23 @@ export function MfaEnrollScreen() {
 
   if (!byApp) {
     return (
-      <AuthLayout title={t('auth:enroll.title')} subtitle={t('auth:enroll.subtitle')}>
+      <AuthLayout
+        title={t('auth:enroll.title')}
+        // 아직 고르기 전이다. "QR 을 스캔하라" 는 다음 단계의 말이다.
+        subtitle={t('auth:enroll.required')}
+        symbol="shield"
+        steps={steps(0)}
+      >
         <div className="flex flex-col gap-3">
           {passkey.isError ? <Alert>{describeError(passkey.error)}</Alert> : null}
           <p className="text-sm text-muted">{t('auth:enroll.chooseHint')}</p>
           {isSupported() ? (
-            <Button loading={passkey.isPending} onClick={() => { passkey.mutate() }}>
+            <Button size="lg" loading={passkey.isPending} onClick={() => { passkey.mutate() }}>
               {t('auth:enroll.choosePasskey')}
             </Button>
           ) : null}
           <Button
+            size="lg"
             variant={isSupported() ? 'secondary' : 'primary'}
             onClick={() => { setByApp(true) }}
           >
@@ -103,7 +121,11 @@ export function MfaEnrollScreen() {
   }
 
   return (
-    <AuthLayout title={t('auth:enroll.title')} subtitle={t('auth:enroll.subtitle')}>
+    <AuthLayout
+      title={t('auth:enroll.title')}
+      subtitle={t('auth:enroll.subtitle')}
+      steps={steps(1)}
+    >
       {enrollment.isPending ? <p className="text-sm text-muted">{t('common:state.loading')}</p> : null}
       {enrollment.isError ? <Alert>{describeError(enrollment.error)}</Alert> : null}
 
@@ -116,7 +138,7 @@ export function MfaEnrollScreen() {
           }}
         >
           <div
-            className="mx-auto w-44 rounded bg-white p-2 [&_svg]:size-full"
+            className="mx-auto w-48 rounded-card border border-border bg-white p-3 [&_svg]:size-full"
             // 서버가 만든 SVG QR 이다. otpauth URI 를 인코딩한 도형뿐이라
             // 사용자 입력이 섞이지 않는다.
             dangerouslySetInnerHTML={{ __html: enrollment.data.qr_svg }}
@@ -137,7 +159,7 @@ export function MfaEnrollScreen() {
             value={code}
             onChange={(e) => { setCode(e.target.value); }}
           />
-          <Button type="submit" loading={confirm.isPending}>
+          <Button type="submit" size="lg" loading={confirm.isPending}>
             {t('auth:enroll.confirm')}
           </Button>
         </form>

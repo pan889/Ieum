@@ -55,19 +55,24 @@ export function SurveyScreen() {
     // 만료·위조·지워진 티켓을 하나로 말한다. 어떤 링크가 살아 있는지
     // 알려 주는 자리가 아니다.
     return (
-      <AuthLayout title={t('desk:csat.title')}>
+      <AuthLayout intro={false} title={t('desk:csat.title')}>
         <Alert>{t('desk:csat.gone')}</Alert>
       </AuthLayout>
     )
   }
   if (!survey.isSuccess) {
-    return <AuthLayout title={t('desk:csat.title')}>{t('common:state.loading')}</AuthLayout>
+    return <AuthLayout intro={false} title={t('desk:csat.title')}>{t('common:state.loading')}</AuthLayout>
   }
 
   const answered = send.data ?? (survey.data.score !== null ? survey.data : null)
   if (answered !== null) {
     return (
-      <AuthLayout title={t('desk:csat.title')} subtitle={answered.summary}>
+      <AuthLayout
+        intro={false}
+        title={t('desk:csat.title')}
+        subtitle={answered.summary}
+        symbol="check"
+      >
         <p className="text-sm text-fg">{t('desk:csat.thanks')}</p>
         <p className="mt-2 text-sm text-muted">
           {t('desk:csat.yourScore', {
@@ -79,7 +84,7 @@ export function SurveyScreen() {
   }
 
   return (
-    <AuthLayout title={t('desk:csat.title')} subtitle={survey.data.summary}>
+    <AuthLayout intro={false} title={t('desk:csat.title')} subtitle={survey.data.summary}>
       <form
         className="flex flex-col gap-4"
         onSubmit={(event) => {
@@ -93,14 +98,14 @@ export function SurveyScreen() {
             "무엇을 고르는 것인지" 는 여기에만 있다. */}
         <fieldset className="flex flex-col gap-2">
           <legend className="text-sm font-medium text-fg">{t('desk:csat.question')}</legend>
-          <div className="flex flex-wrap gap-2">
+          <div className="mt-1 flex flex-wrap gap-2">
             {SCORES.map((value) => (
               <Button
                 key={value}
                 type="button"
-                variant={score === value ? 'primary' : 'ghost'}
+                variant={score === value ? 'primary' : 'secondary'}
                 aria-pressed={score === value}
-                className="flex-1 text-xs"
+                className="min-w-[5.25rem] flex-1 px-2 text-xs"
                 onClick={() => { setScore(value) }}
               >
                 {t(`desk:csat.score.${String(value)}`)}
@@ -119,7 +124,7 @@ export function SurveyScreen() {
 
         {/* 점수를 안 고르면 보낼 수 없다. 한마디만 오는 답을 받으면 평균의
             분모를 말할 수 없다 — 서버도 거절한다. */}
-        <Button type="submit" loading={send.isPending} disabled={score === null}>
+        <Button type="submit" size="lg" loading={send.isPending} disabled={score === null}>
           {t('desk:csat.send')}
         </Button>
       </form>

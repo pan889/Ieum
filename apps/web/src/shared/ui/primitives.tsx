@@ -23,13 +23,15 @@ const VARIANTS: Record<NonNullable<ButtonProps['variant']>, string> = {
   secondary:
     'bg-surface text-fg border border-border-strong hover:bg-surface-raised active:bg-sunken',
   ghost: 'text-muted hover:bg-surface-raised hover:text-fg active:bg-sunken',
-  danger: 'bg-danger text-white hover:brightness-110 active:brightness-95',
+  // 어두운 화면의 빨강은 밝다. 흰 글자를 얹으면 안 읽힌다 — 짝을 토큰이 정한다.
+  danger: 'bg-danger text-danger-fg hover:brightness-110 active:brightness-95',
 }
 
 const SIZES: Record<NonNullable<ButtonProps['size']>, string> = {
   sm: 'h-8 gap-1.5 px-3 text-xs',
   md: 'h-9 gap-2 px-3.5 text-sm',
-  lg: 'h-11 gap-2 px-5 text-base',
+  // 로그인·포털처럼 휴대폰으로 여는 화면의 주 단추.
+  lg: 'h-[3.25rem] gap-2 rounded-xl px-5 text-md font-semibold',
 }
 
 export function Button({
@@ -50,7 +52,9 @@ export function Button({
       // 네이티브 button 을 쓴다. div+onClick 은 키보드로 못 쓴다.
       type={type}
       className={clsx(
-        'inline-flex shrink-0 items-center justify-center whitespace-nowrap rounded-md',
+        'inline-flex shrink-0 items-center justify-center whitespace-nowrap',
+        // `lg` 는 자기 모서리를 갖는다. 둘을 같이 적으면 CSS 순서가 이긴다.
+        size !== 'lg' && 'rounded-md',
         'font-medium transition-[background-color,filter,box-shadow] duration-150',
         'disabled:cursor-not-allowed disabled:opacity-45 disabled:shadow-none',
         SIZES[size],
@@ -192,7 +196,7 @@ export function Alert({
       className={clsx(
         'rounded-md border px-3 py-2 text-sm',
         tone === 'danger'
-          ? 'border-danger/40 bg-danger/10 text-danger'
+          ? 'border-danger/25 bg-danger-soft text-danger'
           : 'border-border bg-surface-raised text-muted',
       )}
     >
@@ -291,8 +295,8 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
         aria-describedby={describedBy || undefined}
         className={clsx(
           'min-h-24 rounded-md border bg-surface px-3 py-2 text-sm text-fg',
-          'placeholder:text-muted',
-          error ? 'border-danger' : 'border-border',
+          'placeholder:text-subtle',
+          error ? 'border-danger' : 'border-border-strong',
           className,
         )}
         {...rest}
@@ -328,7 +332,7 @@ export function Chip({
       // 화면에서 제일 시끄러운 것이 필터가 되고, 정작 데이터가 뒤로 밀린다.
       // 눌렸다는 것만 조용히 말한다 — 색 + 테두리 + 굵기.
       className={clsx(
-        'inline-flex h-7 items-center rounded-md border px-2.5 text-xs transition-colors',
+        'inline-flex h-7 items-center rounded-full border px-3 text-xs transition-colors',
         pressed
           ? 'border-accent/35 bg-accent-soft font-semibold text-accent'
           : 'border-border bg-surface font-medium text-muted hover:border-border-strong hover:text-fg',
@@ -351,17 +355,17 @@ export function Badge({
   const TONES: Record<string, string> = {
     neutral: 'border-border bg-sunken text-muted',
     todo: 'border-border bg-sunken text-muted',
-    in_progress: 'border-accent/25 bg-accent-soft text-accent',
+    in_progress: 'border-progress/20 bg-progress-soft text-progress',
     done: 'border-success/25 bg-success-soft text-success',
     // 워크플로우 카테고리가 아닌 자리에도 배지가 필요하다(계정 상태 등).
-    // `in_progress` 를 재사용하면 색은 맞지만 이름이 거짓말을 한다.
+    // `in_progress` 를 재사용하면 이름이 거짓말을 한다.
     info: 'border-accent/25 bg-accent-soft text-accent',
     danger: 'border-danger/25 bg-danger-soft text-danger',
   }
   return (
     <span
       className={clsx(
-        'inline-flex items-center rounded-md border px-2 py-0.5 text-2xs font-medium',
+        'inline-flex items-center rounded-full border px-2.5 py-0.5 text-2xs font-semibold',
         TONES[tone] ?? TONES['neutral'],
         className,
       )}
@@ -391,7 +395,7 @@ export function PageHeader({
   return (
     <header className={clsx('flex flex-wrap items-start gap-x-4 gap-y-2', className)}>
       <div className="min-w-0 flex-1">
-        <h1 className="truncate text-2xl font-semibold tracking-tight text-fg">{title}</h1>
+        <h1 className="truncate text-2xl font-bold tracking-tight text-fg">{title}</h1>
         {description ? <p className="mt-1 text-sm text-muted">{description}</p> : null}
       </div>
       {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
@@ -425,7 +429,7 @@ export function EmptyState({
         className,
       )}
     >
-      <p className="text-md font-medium text-fg">{title}</p>
+      <p className="text-md font-semibold tracking-tight text-fg">{title}</p>
       {description ? (
         <p className="max-w-sm text-balance text-sm text-muted">{description}</p>
       ) : null}

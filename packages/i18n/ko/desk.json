@@ -367,5 +367,10 @@
   "sla.timezone": "타임존",
   "sla.title": "SLA",
   "sla.workingHours": "업무 시간",
-  "sla.workingHoursHint": "요일마다 한 줄, 월요일=0. 예: 0 09:00-12:00 13:00-18:00"
+  "sla.workingHoursHint": "요일마다 한 줄, 월요일=0. 예: 0 09:00-12:00 13:00-18:00",
+  "portal.back": "처음으로",
+  "portal.stepPick": "유형 고르기",
+  "portal.stepWrite": "내용 쓰기",
+  "portal.stepDone": "보내기 완료",
+  "portal.guide": "가장 가까운 것을 고르면 필요한 내용만 여쭤볼게요."
 }

@@ -3,9 +3,19 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { BrandMark } from '@/app/BrandMark'
+import { NavIcon } from '@/app/NavIcon'
 import { authApi } from '@/shared/api'
 import { describeError } from '@/shared/api/errors'
-import { Alert, Button, Card, Field } from '@/shared/ui/primitives'
+import {
+  JourneyLayout,
+  JourneyShell,
+  JourneySteps,
+  Sheet,
+  SheetSymbol,
+  Wordmark,
+  type GlyphName,
+} from '@/shared/ui/Journey'
+import { Alert, Button, Field } from '@/shared/ui/primitives'
 
 import { stageFor } from './stage'
 import { useAuthStore } from './store'
@@ -55,7 +65,7 @@ export function LoginScreen() {
   return (
     <AuthLayout title={t('auth:login.title')} subtitle={t('auth:login.subtitle')}>
       <form
-        className="flex flex-col gap-4"
+        className="flex flex-col gap-5"
         onSubmit={(event) => {
           event.preventDefault()
           login.mutate()
@@ -81,7 +91,7 @@ export function LoginScreen() {
           value={password}
           onChange={(e) => { setPassword(e.target.value); }}
         />
-        <Button type="submit" size="lg" className="w-full" loading={login.isPending}>
+        <Button type="submit" size="lg" className="mt-1 w-full" loading={login.isPending}>
           {login.isPending ? t('auth:login.submitting') : t('auth:login.submit')}
         </Button>
       </form>
@@ -100,6 +110,7 @@ export function LoginScreen() {
             <Button
               key={provider.id}
               variant="secondary"
+              size="lg"
               className="w-full"
               loading={startSso.isPending}
               onClick={() => { startSso.mutate({ id: provider.id, kind: provider.kind }) }}
@@ -114,31 +125,90 @@ export function LoginScreen() {
 }
 
 /**
- * 로그인·MFA·초대 수락이 함께 쓰는 바깥틀.
+ * 로그인·MFA·초대 수락·만족도 조사가 함께 쓰는 바깥틀.
+ *
+ * `steps` 는 **단계가 확실할 때만** 준다. 로그인 화면에는 없다 — 이 사람이
+ * 2단계 인증을 거칠지는 비밀번호를 확인한 뒤에야 안다.
+ *
+ * `intro` 를 끄는 자리는 만족도 조사다. 고객에게 이 제품이 무엇인지 소개할
+ * 이유가 없다.
  */
 export function AuthLayout({
   title,
   subtitle,
+  steps,
+  symbol,
+  intro = true,
   children,
 }: {
   title: string
   subtitle?: string
+  steps?: { labels: readonly string[]; current: number }
+  symbol?: GlyphName
+  intro?: boolean
   children: React.ReactNode
 }) {
+  const { t } = useTranslation('auth')
   return (
-    <main className="flex min-h-dvh items-center justify-center bg-bg px-4 py-12">
-      <div className="flex w-full max-w-[25rem] flex-col gap-8">
-        <div className="flex items-center gap-2.5 text-lg font-semibold tracking-tight text-fg">
+    <JourneyShell
+      brand={
+        <span className="flex items-center gap-2.5">
           <BrandMark />
-          <span>Ieum</span>
-        </div>
+          <Wordmark>Ieum</Wordmark>
+        </span>
+      }
+      label={intro ? t('auth:intro.label') : null}
+      footer={intro ? t('auth:intro.footer') : null}
+    >
+      <main>
+        <JourneyLayout intro={intro ? <Intro /> : null}>
+          {steps ? <JourneySteps steps={steps.labels} current={steps.current} /> : null}
+          <Sheet>
+            {symbol ? <SheetSymbol name={symbol} /> : null}
+            <h1 className="text-2xl font-bold tracking-tighter text-fg sm:text-[1.75rem] sm:leading-10">
+              {title}
+            </h1>
+            {subtitle ? <p className="mt-2.5 text-sm text-muted">{subtitle}</p> : null}
+            <div className="mt-7">{children}</div>
+          </Sheet>
+        </JourneyLayout>
+      </main>
+    </JourneyShell>
+  )
+}
 
-        <Card className="w-full p-7 sm:p-8">
-          <h1 className="text-2xl font-semibold tracking-tight text-fg">{title}</h1>
-          {subtitle ? <p className="mt-2 text-sm text-muted">{subtitle}</p> : null}
-          <div className="mt-6">{children}</div>
-        </Card>
-      </div>
-    </main>
+/**
+ * 왼쪽 안내. **제목 태그를 쓰지 않는다** — 이 화면의 제목은 카드 안의 하나이고,
+ * 낭독기로 제목을 훑는 사람이 소개 글을 먼저 만나면 안 된다. 좁은 화면에서는
+ * 통째로 접는다.
+ */
+function Intro() {
+  const { t } = useTranslation(['auth', 'common'])
+  const parts = [
+    { icon: 'issues', title: t('common:nav.issues'), body: t('auth:intro.issues') },
+    { icon: 'wiki', title: t('common:nav.wiki'), body: t('auth:intro.wiki') },
+    { icon: 'desk', title: t('common:nav.desk'), body: t('auth:intro.desk') },
+  ]
+  return (
+    <div className="hidden pt-10 lg:block">
+      <p className="text-xs font-semibold text-accent">{t('auth:intro.eyebrow')}</p>
+      <p className="mt-4 whitespace-pre-line text-[2.375rem] font-bold leading-[1.4] tracking-tighter text-fg">
+        {t('auth:intro.title')}
+      </p>
+      <p className="mt-5 max-w-md text-base leading-7 text-muted">{t('auth:intro.body')}</p>
+      <ul className="mt-9 max-w-md border-t border-border">
+        {parts.map((part) => (
+          <li key={part.icon} className="flex items-center gap-3.5 border-b border-border py-4">
+            <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-accent-soft text-accent">
+              <NavIcon name={part.icon} />
+            </span>
+            <span className="min-w-0">
+              <span className="block text-sm font-semibold text-fg">{part.title}</span>
+              <span className="block text-xs text-muted">{part.body}</span>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
   )
 }

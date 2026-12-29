@@ -367,5 +367,10 @@
   "sla.timezone": "Timezone",
   "sla.title": "SLA",
   "sla.workingHours": "Working hours",
-  "sla.workingHoursHint": "One line per weekday: Mon=0. For example 0 09:00-12:00 13:00-18:00"
+  "sla.workingHoursHint": "One line per weekday: Mon=0. For example 0 09:00-12:00 13:00-18:00",
+  "portal.back": "Back to start",
+  "portal.stepPick": "Choose",
+  "portal.stepWrite": "Write",
+  "portal.stepDone": "Sent",
+  "portal.guide": "Pick what is closest and we will only ask for what we need."
 }

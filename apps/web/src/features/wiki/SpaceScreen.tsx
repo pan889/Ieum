@@ -69,8 +69,10 @@ export function SpaceScreen() {
   }
 
   return (
-    <section className="flex gap-6">
-      <nav className="w-64 shrink-0">
+    // 좁은 화면에서는 **본문이 먼저**다. 나란히 두면 옆 칸이 폭을 다 가져가고
+    // 본문이 한 줄에 몇 글자씩 세로로 선다.
+    <section className="flex flex-col-reverse gap-8 md:flex-row md:gap-6">
+      <nav className="w-full shrink-0 md:w-64">
         <header className="mb-2 flex items-baseline gap-2">
           <Link to="/wiki" className="text-xs text-accent hover:underline">
             {t('wiki:spaces.title')}
@@ -79,35 +81,40 @@ export function SpaceScreen() {
         </header>
 
         <Button
-          variant="ghost"
-          className="w-full justify-start text-xs"
+          variant="secondary"
+          className="w-full"
           onClick={() => { setCreatingUnder(null) }}
         >
           {t('wiki:page.newTop')}
         </Button>
 
-        <Link
-          to="/wiki/$spaceKey/$"
-          params={{ spaceKey, _splat: 'blog' }}
-          className={clsx(
-            'rounded-md px-2 py-1.5 text-xs',
-            showingBlog ? 'bg-surface-raised font-medium text-fg' : 'text-muted hover:text-fg',
-          )}
-        >
-          {t('wiki:blog.nav')}
-        </Link>
+        {/* 새 문서 말고는 **가끔 쓰는 것**이다. 한 줄씩 차지하면 트리가 화면 반쯤
+            아래에서 시작한다 — 작게 모으고 선으로 가른다. */}
+        <div className="mb-3 mt-2 flex flex-wrap items-center gap-x-1 border-b border-border pb-2">
+          <Link
+            to="/wiki/$spaceKey/$"
+            params={{ spaceKey, _splat: 'blog' }}
+            className={clsx(
+              'rounded-md px-2 py-1.5 text-xs font-medium',
+              showingBlog ? 'bg-accent-soft text-accent' : 'text-muted hover:text-fg',
+            )}
+          >
+            {t('wiki:blog.nav')}
+          </Link>
 
-        <WatchButton target="space" id={space.data.id} />
+          <WatchButton target="space" id={space.data.id} />
 
-        <Transfer spaceId={space.data.id} spaceKey={spaceKey} onImported={refresh} />
+          <Button
+            variant="ghost"
+            size="sm"
+            className="px-2"
+            onClick={() => { setShowTemplates((v) => !v) }}
+          >
+            {t('wiki:template.title')}
+          </Button>
 
-        <Button
-          variant="ghost"
-          className="mb-2 w-full justify-start text-xs"
-          onClick={() => { setShowTemplates((v) => !v) }}
-        >
-          {t('wiki:template.title')}
-        </Button>
+          <Transfer spaceId={space.data.id} spaceKey={spaceKey} onImported={refresh} />
+        </div>
 
         {creatingUnder !== undefined ? (
           <NewPageForm
@@ -229,7 +236,7 @@ function TreeRow({
         params={{ spaceKey, _splat: node.path }}
         className={clsx(
           'min-w-0 flex-1 truncate rounded px-1 py-1 hover:bg-surface-raised',
-          active ? 'bg-surface-raised font-medium text-accent' : 'text-fg',
+          active ? 'bg-accent-soft font-semibold text-accent' : 'text-fg',
         )}
         style={{ paddingLeft: `${String(node.depth * 0.75 + 0.25)}rem` }}
         aria-current={active ? 'page' : undefined}
@@ -374,17 +381,18 @@ function Transfer({
   const busy = (word: boolean) => exportPaper.isPending && exportPaper.variables === word
 
   return (
-    <div className="mb-2 flex flex-col gap-1">
+    <div className="flex flex-col gap-1">
       {/*
         **묶음에 이름을 준다.** 문서 쪽에도 같은 이름의 PDF·Word 버튼이 있어서,
         이름만으로는 "이 스페이스를 내보내는 버튼" 과 "이 문서를 내보내는
         버튼" 이 구별되지 않는다 — 스크린리더로 듣는 사람에게는 그 둘이 같은
         말이다 (ux-principles "묶음에는 묶음의 이름을 준다").
       */}
-      <div className="flex gap-1" role="group" aria-label={t('wiki:transfer.spaceGroup')}>
+      <div className="flex flex-wrap" role="group" aria-label={t('wiki:transfer.spaceGroup')}>
         <Button
           variant="ghost"
-          className="text-xs"
+          size="sm"
+          className="px-2"
           loading={importFile.isPending}
           onClick={() => { input.current?.click() }}
         >
@@ -392,7 +400,8 @@ function Transfer({
         </Button>
         <Button
           variant="ghost"
-          className="text-xs"
+          size="sm"
+          className="px-2"
           loading={exportZip.isPending}
           onClick={() => { exportZip.mutate() }}
         >
@@ -400,7 +409,8 @@ function Transfer({
         </Button>
         <Button
           variant="ghost"
-          className="text-xs"
+          size="sm"
+          className="px-2"
           loading={busy(false)}
           onClick={() => { exportPaper.mutate(false) }}
         >
@@ -408,7 +418,8 @@ function Transfer({
         </Button>
         <Button
           variant="ghost"
-          className="text-xs"
+          size="sm"
+          className="px-2"
           loading={busy(true)}
           onClick={() => { exportPaper.mutate(true) }}
         >

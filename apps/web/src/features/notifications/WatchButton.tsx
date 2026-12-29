@@ -60,7 +60,8 @@ export function WatchButton({
   return (
     <Button
       variant="ghost"
-      className="text-xs"
+      size="sm"
+      className="px-2"
       aria-pressed={watching}
       loading={toggle.isPending}
       title={toggle.isError ? describeError(toggle.error) : undefined}

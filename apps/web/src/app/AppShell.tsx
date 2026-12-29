@@ -12,6 +12,7 @@ import { GLOBAL_SHORTCUTS, type GlobalShortcutId } from '@/shared/keys/catalog'
 import { applyTheme, readTheme, THEMES, writeTheme, type Theme } from '@/shared/theme'
 import { useShortcuts } from '@/shared/keys/useHotkeys'
 import { SOURCE_URL } from '@/shared/source'
+import { Wordmark } from '@/shared/ui/Journey'
 import { Button } from '@/shared/ui/primitives'
 
 const FOOT_SELECT =
@@ -221,7 +222,7 @@ export function AppShell() {
         )}
       >
         <div className={clsx(
-          'flex h-16 shrink-0 items-center gap-2.5 border-b border-sidebar-border px-4',
+          'flex h-16 shrink-0 items-center gap-2.5 px-4',
           collapsed && 'md:justify-center md:px-2',
         )}>
           <Link
@@ -232,7 +233,7 @@ export function AppShell() {
           >
             <BrandMark />
             <span className={clsx('min-w-0', collapsed && 'md:sr-only')}>
-              <span className="block text-base font-semibold tracking-tight">Ieum</span>
+              <Wordmark>Ieum</Wordmark>
             </span>
           </Link>
           <button
@@ -261,7 +262,7 @@ export function AppShell() {
                 {group ? (
                   <li
                     className={clsx(
-                      'px-2.5 pb-1 pt-2 text-2xs font-semibold tracking-[0.04em] text-sidebar-muted',
+                      'px-3 pb-1 pt-2 text-2xs font-semibold text-sidebar-muted',
                       collapsed && 'md:sr-only',
                     )}
                   >
@@ -284,7 +285,7 @@ export function AppShell() {
                         title={collapsed ? t(item.labelKey) : undefined}
                         onClick={() => { setMobileOpen(false) }}
                         className={clsx(
-                          'group relative flex h-9 items-center gap-2.5 rounded-md px-2.5 text-sm transition-colors',
+                          'group relative flex h-10 items-center gap-3 rounded-xl px-3 text-sm transition-colors',
                           collapsed && 'md:justify-center md:px-0',
                           active
                             ? 'bg-sidebar-active font-semibold text-accent'
@@ -300,7 +301,7 @@ export function AppShell() {
                         {item.to === '/notifications' && (unread.data ?? 0) > 0 ? (
                           <span
                             className={clsx(
-                              'ml-auto min-w-5 rounded-md bg-accent-soft px-1.5 text-center text-2xs font-semibold leading-5 text-accent',
+                              'ml-auto min-w-5 rounded-full bg-surface px-1.5 text-center text-2xs font-semibold leading-5 text-accent',
                               collapsed && 'md:absolute md:right-0 md:top-0 md:size-2 md:min-w-0 md:overflow-hidden md:p-0 md:text-[0px]',
                             )}
                             aria-label={t('notifications:list.unreadCount', {
@@ -326,28 +327,41 @@ export function AppShell() {
               type="button"
               aria-label={t('common:nav.openProfile')}
               onClick={toggleSidebar}
-              className="mx-auto hidden size-9 place-items-center rounded-md border border-sidebar-border bg-sidebar-hover text-sm font-semibold text-sidebar-fg md:grid"
+              className="mx-auto hidden size-9 place-items-center rounded-full bg-accent-soft text-sm font-semibold text-sidebar-fg md:grid"
             >
               {user.display_name.trim().slice(0, 1).toUpperCase()}
             </button>
           ) : null}
           <div className={clsx(collapsed && 'md:hidden')}>
-            {user ? (
-              <div className="flex items-center gap-2.5 px-1 py-1.5">
-                <span
-                  aria-hidden="true"
-                  className="grid size-8 shrink-0 place-items-center rounded-md bg-accent-soft text-xs font-semibold text-accent"
-                >
-                  {user.display_name.trim().slice(0, 1).toUpperCase()}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-xs font-medium text-sidebar-fg">
-                    {user.display_name}
+            {/* 나가는 단추는 **이름을 못 불러와도** 있어야 한다. 그래서 줄은 늘
+                그리고 이름만 조건이다. */}
+            <div className="flex items-center gap-2.5 px-1 py-1.5">
+              {user ? (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="grid size-9 shrink-0 place-items-center rounded-full bg-accent-soft text-xs font-semibold text-accent"
+                  >
+                    {user.display_name.trim().slice(0, 1).toUpperCase()}
                   </span>
-                  <span className="block truncate text-2xs text-sidebar-muted">{user.email}</span>
-                </span>
-              </div>
-            ) : null}
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-xs font-medium text-sidebar-fg">
+                      {user.display_name}
+                    </span>
+                    <span className="block truncate text-2xs text-sidebar-muted">{user.email}</span>
+                  </span>
+                </>
+              ) : null}
+              <Button
+                variant="ghost"
+                size="sm"
+                className="px-2 text-sidebar-muted hover:bg-sidebar-hover hover:text-sidebar-fg"
+                loading={signOut.isPending}
+                onClick={() => { signOut.mutate(); }}
+              >
+                {t('common:nav.signOut')}
+              </Button>
+            </div>
 
             <div className="mt-3 flex items-center gap-1.5">
               <label className="min-w-0 flex-1">
@@ -386,16 +400,6 @@ export function AppShell() {
                   ))}
                 </select>
               </label>
-
-              <Button
-                variant="ghost"
-                size="sm"
-                className="px-1.5 text-sidebar-muted hover:bg-sidebar-hover hover:text-sidebar-fg"
-                loading={signOut.isPending}
-                onClick={() => { signOut.mutate(); }}
-              >
-                {t('common:nav.signOut')}
-              </Button>
             </div>
 
             <a
@@ -423,7 +427,7 @@ export function AppShell() {
       </nav>
 
       <main className="min-w-0 flex-1 overflow-y-auto bg-bg">
-        <header className="sticky top-0 z-20 flex h-16 items-center gap-3 border-b border-border bg-surface px-4 sm:px-6 lg:px-8">
+        <header className="sticky top-0 z-20 flex h-16 items-center gap-3 border-b border-border bg-bg px-4 sm:px-6 lg:px-8">
           <button
             ref={menuTrigger}
             type="button"
@@ -452,7 +456,7 @@ export function AppShell() {
           </div>
 
           <form
-            className="hidden h-9 w-full max-w-[19rem] items-center gap-2 rounded-md border border-border-strong bg-surface px-3 transition-colors focus-within:border-accent sm:flex"
+            className="hidden h-9 w-full max-w-[19rem] items-center gap-2 rounded-full border border-border-strong bg-surface px-3 transition-colors focus-within:border-accent sm:flex"
             role="search"
             onSubmit={(event) => {
               event.preventDefault()
@@ -489,7 +493,7 @@ export function AppShell() {
           >
             <NavIcon name="notifications" />
             {(unread.data ?? 0) > 0 ? (
-              <span className="absolute right-1 top-1 size-2 rounded-full bg-danger ring-2 ring-surface" />
+              <span className="absolute right-2 top-2 size-2 rounded-full bg-danger ring-2 ring-bg" />
             ) : null}
           </Link>
           {pathname === '/issues' || pathname === '/issues/new' ? null : (

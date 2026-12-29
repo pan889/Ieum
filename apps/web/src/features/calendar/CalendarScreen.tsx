@@ -228,8 +228,8 @@ function Week({
                   item.overdue
                     ? 'bg-danger/15 text-danger'
                     : item.state_category === 'done'
-                      ? 'bg-success/15 text-success'
-                      : 'bg-accent/15 text-accent',
+                      ? 'bg-success-soft text-success'
+                      : 'bg-progress-soft text-progress',
                   // 잘린 쪽은 모서리를 펴서 "이어진다" 를 보이게 한다.
                   item.continuesLeft ? 'rounded-l-none' : '',
                   item.continuesRight ? 'rounded-r-none' : '',

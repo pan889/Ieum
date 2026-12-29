@@ -115,5 +115,7 @@
   "state.pickProject": "먼저 프로젝트를 고르세요",
   "state.pickProjectHint": "위에서 프로젝트를 하나 고르면 이 화면이 그 프로젝트의 것으로 채워집니다.",
   "theme.label": "화면 색",
-  "source.label": "소스 코드 (AGPL-3.0)"
+  "source.label": "소스 코드 (AGPL-3.0)",
+  "steps.label": "진행 단계",
+  "steps.done": "(끝남)"
 }

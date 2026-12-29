@@ -41,13 +41,19 @@ export function AcceptInviteScreen() {
     )
   }
 
+  const steps = (current: number) => ({
+    labels: [t('auth:invite.title'), t('auth:login.submit')],
+    current,
+  })
+
   if (accept.isSuccess) {
     return (
-      <AuthLayout title={t('auth:invite.title')}>
+      <AuthLayout title={t('auth:invite.title')} symbol="check" steps={steps(1)}>
         <p className="text-sm text-fg">{t('auth:invite.done')}</p>
         {/* 로그인 화면은 앱의 뿌리다. 라우터가 없으므로 주소로 옮긴다. */}
         <Button
-          className="mt-4 w-full"
+          size="lg"
+          className="mt-6 w-full"
           onClick={() => { window.location.href = '/' }}
         >
           {t('auth:login.submit')}
@@ -57,7 +63,11 @@ export function AcceptInviteScreen() {
   }
 
   return (
-    <AuthLayout title={t('auth:invite.title')} subtitle={t('auth:invite.subtitle')}>
+    <AuthLayout
+      title={t('auth:invite.title')}
+      subtitle={t('auth:invite.subtitle')}
+      steps={steps(0)}
+    >
       <form
         className="flex flex-col gap-4"
         onSubmit={(event) => {
@@ -77,7 +87,7 @@ export function AcceptInviteScreen() {
           onChange={(e) => { setPassword(e.target.value) }}
         />
 
-        <Button type="submit" loading={accept.isPending}>
+        <Button type="submit" size="lg" loading={accept.isPending}>
           {t('auth:invite.submit')}
         </Button>
       </form>

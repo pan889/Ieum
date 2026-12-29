@@ -19,8 +19,10 @@ import type { PortalInfo } from '@ieum/api-client'
 import { useAuthStore } from '@/features/auth/store'
 import { deskApi } from '@/shared/api'
 import { describeError } from '@/shared/api/errors'
-import { Alert, Button, Card, Field } from '@/shared/ui/primitives'
+import { JourneyLayout, JourneySteps, Sheet, SheetSymbol } from '@/shared/ui/Journey'
+import { Alert, Button, Field } from '@/shared/ui/primitives'
 
+import { BackLink } from './BackLink'
 import { PortalField, type AnswerValue } from './PortalField'
 import type { PortalRoute } from './routes'
 
@@ -61,8 +63,9 @@ function Articles({
   if (rows.length === 0) return null
 
   return (
-    <Card className="flex flex-col gap-2">
-      <h2 className="text-sm font-medium">{t('desk:form.articles')}</h2>
+    // 흰 카드 안에 놓이므로 면으로 구별한다. 카드 안의 카드는 선만 늘린다.
+    <div className="flex flex-col gap-2 rounded-card bg-accent-soft p-5">
+      <h2 className="text-sm font-semibold">{t('desk:form.articles')}</h2>
       <p className="text-xs text-muted">{t('desk:form.articlesHint')}</p>
       <ul className="flex flex-col gap-2">
         {rows.map((article) => (
@@ -76,7 +79,7 @@ function Articles({
           </li>
         ))}
       </ul>
-    </Card>
+    </div>
   )
 }
 
@@ -137,21 +140,24 @@ export function PortalForm({
   if (form.isError) return <Alert>{describeError(form.error)}</Alert>
   if (!form.data) return <p className="text-sm text-muted">{t('common:state.loading')}</p>
 
+  const steps = [t('desk:portal.stepPick'), t('desk:portal.stepWrite'), t('desk:portal.stepDone')]
+  const home = () => { onNavigate({ kind: 'home', slug: portal.slug }) }
+
   if (filed && !user) {
     return (
-      <Card className="flex flex-col gap-2">
-        <p className="text-sm font-medium">{t('desk:portal.filed')}</p>
-        <p className="text-sm text-muted">{t('desk:portal.filedNumber', { key: filed.key })}</p>
-        <Button
-          className="self-start text-xs"
-          variant="ghost"
-          onClick={() => {
-            onNavigate({ kind: 'home', slug: portal.slug })
-          }}
-        >
-          {t('common:action.close')}
-        </Button>
-      </Card>
+      <JourneyLayout>
+        <JourneySteps steps={steps} current={2} />
+        <Sheet>
+          <SheetSymbol name="check" />
+          <h1 className="text-2xl font-bold tracking-tighter">{t('desk:portal.filed')}</h1>
+          <p className="mt-2.5 text-sm text-muted">
+            {t('desk:portal.filedNumber', { key: filed.key })}
+          </p>
+          <Button size="lg" variant="secondary" className="mt-7 w-full" onClick={home}>
+            {t('common:action.close')}
+          </Button>
+        </Sheet>
+      </JourneyLayout>
     )
   }
 
@@ -163,101 +169,116 @@ export function PortalForm({
     if (Array.isArray(value)) return value.length === 0
     return false
   })
-  const guestReady = Boolean(user) || (guest.email.trim() && guest.name.trim())
+  // 게스트의 이름·이메일도 **빠진 것에 넣는다.** 빼 두었더니 폼을 다 채운 사람에게
+  // 단추만 안 눌리고 무엇이 남았는지는 아무 데도 없었다.
+  const needed = [
+    ...missing.map((field) => field.label),
+    ...(user || guest.name.trim() ? [] : [t('desk:form.guestName')]),
+    ...(user || guest.email.trim() ? [] : [t('desk:form.guestEmail')]),
+  ]
 
   return (
-    <form
-      className="flex flex-col gap-4"
-      onSubmit={(event) => {
-        event.preventDefault()
-        submit.mutate()
-      }}
+    <JourneyLayout
+      intro={
+        <div className="lg:sticky lg:top-8 lg:pt-6">
+          <BackLink label={t('desk:portal.back')} onClick={home} />
+          <h1 className="mt-5 text-2xl font-bold leading-tight tracking-tighter sm:text-[2.125rem] sm:leading-[1.4]">
+            {form.data.request_type.name}
+          </h1>
+          {form.data.request_type.description ? (
+            <p className="mt-2.5 text-base leading-7 text-muted">
+              {form.data.request_type.description}
+            </p>
+          ) : null}
+        </div>
+      }
     >
-      <header>
-        <h1 className="text-xl font-semibold">{form.data.request_type.name}</h1>
-        {form.data.request_type.description ? (
-          <p className="mt-1 text-sm text-muted">{form.data.request_type.description}</p>
-        ) : null}
-      </header>
+      <JourneySteps steps={steps} current={1} />
+      <form
+        className="flex flex-col gap-5"
+        onSubmit={(event) => {
+          event.preventDefault()
+          submit.mutate()
+        }}
+      >
+        <Sheet className="flex flex-col gap-6">
+          {submit.isError ? <Alert>{describeError(submit.error)}</Alert> : null}
 
-      {submit.isError ? <Alert>{describeError(submit.error)}</Alert> : null}
+          {form.data.fields.map((field) => (
+            <PortalField
+              key={field.key}
+              field={field}
+              value={answers[field.key] ?? null}
+              onChange={(value) => {
+                setAnswers((current) => ({ ...current, [field.key]: value }))
+              }}
+            />
+          ))}
 
-      {form.data.fields.map((field) => (
-        <PortalField
-          key={field.key}
-          field={field}
-          value={answers[field.key] ?? null}
-          onChange={(value) => {
-            setAnswers((current) => ({ ...current, [field.key]: value }))
-          }}
-        />
-      ))}
-
-      {/* 제목 아래에 둔다. 폼 맨 위에 두면 아직 아무 것도 안 적었을 때 빈
-          자리가 되고, 맨 아래면 다 적고 나서야 보인다 — 다 적은 사람은
-          문서를 읽지 않고 보낸다. */}
-      <Articles
-        slug={portal.slug}
-        requestTypeId={requestTypeId}
-        query={typeof answers['summary'] === 'string' ? answers['summary'] : ''}
-      />
-
-      {user ? null : (
-        <Card className="flex flex-col gap-3">
-          <Field
-            label={t('desk:form.guestName')}
-            required
-            value={guest.name}
-            onChange={(event) => {
-              setGuest({ ...guest, name: event.target.value })
-            }}
+          {/* 제목 아래에 둔다. 폼 맨 위에 두면 아직 아무 것도 안 적었을 때 빈
+              자리가 되고, 맨 아래면 다 적고 나서야 보인다 — 다 적은 사람은
+              문서를 읽지 않고 보낸다. */}
+          <Articles
+            slug={portal.slug}
+            requestTypeId={requestTypeId}
+            query={typeof answers['summary'] === 'string' ? answers['summary'] : ''}
           />
-          <Field
-            label={t('desk:form.guestEmail')}
-            hint={t('desk:form.guestEmailHint')}
-            type="email"
-            required
-            value={guest.email}
-            onChange={(event) => {
-              setGuest({ ...guest, email: event.target.value })
-            }}
-          />
-          {/* 문장만 두면 갈 길이 없는 안내다. 링크로 만든다 — 로그인한
-              고객은 `App.tsx` 가 마지막으로 본 창구로 되돌려 보낸다. */}
-          <p className="text-xs text-muted">
-            {t('desk:form.orSignIn')}{' '}
-            <a className="underline" href="/">
-              {t('desk:portal.signIn')}
-            </a>
-          </p>
-        </Card>
-      )}
 
-      {/* **비활성 버튼은 이유를 말해야 한다.** 말없이 눌리지 않는 버튼은
-          "손잡이는 있고 대상만 없고 화면은 아무 말도 하지 않는" 그 자리다 —
-          고객은 무엇이 남았는지 모르고 떠난다. 남은 항목의 라벨을 그대로
-          읽어 준다. */}
-      {missing.length > 0 ? (
-        <p className="text-xs text-muted">
-          {t('desk:form.missing', { fields: missing.map((field) => field.label).join(', ') })}
-        </p>
-      ) : null}
+          {user ? null : (
+            <div className="flex flex-col gap-6 border-t border-border pt-6">
+              <Field
+                label={`${t('desk:form.guestName')} *`}
+                required
+                value={guest.name}
+                onChange={(event) => {
+                  setGuest({ ...guest, name: event.target.value })
+                }}
+              />
+              <Field
+                label={`${t('desk:form.guestEmail')} *`}
+                hint={t('desk:form.guestEmailHint')}
+                type="email"
+                required
+                value={guest.email}
+                onChange={(event) => {
+                  setGuest({ ...guest, email: event.target.value })
+                }}
+              />
+              {/* 문장만 두면 갈 길이 없는 안내다. 링크로 만든다 — 로그인한
+                  고객은 `App.tsx` 가 마지막으로 본 창구로 되돌려 보낸다. */}
+              <p className="text-xs text-muted">
+                {t('desk:form.orSignIn')}{' '}
+                <a className="font-semibold text-accent underline underline-offset-4" href="/">
+                  {t('desk:portal.signIn')}
+                </a>
+              </p>
+            </div>
+          )}
 
-      <div className="flex items-center gap-2">
-        <Button type="submit" disabled={missing.length > 0 || !guestReady || submit.isPending}>
-          {submit.isPending ? t('desk:form.sending') : t('desk:form.submit')}
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          className="text-xs"
-          onClick={() => {
-            onNavigate({ kind: 'home', slug: portal.slug })
-          }}
-        >
-          {t('common:action.cancel')}
-        </Button>
-      </div>
-    </form>
+          <div className="flex flex-col gap-3">
+            {/* **비활성 버튼은 이유를 말해야 한다.** 말없이 눌리지 않는 버튼은
+                "손잡이는 있고 대상만 없고 화면은 아무 말도 하지 않는" 그 자리다 —
+                고객은 무엇이 남았는지 모르고 떠난다. 남은 항목의 라벨을 그대로
+                읽어 준다. */}
+            {needed.length > 0 ? (
+              <p className="text-xs text-muted">
+                {t('desk:form.missing', { fields: needed.join(', ') })}
+              </p>
+            ) : null}
+            <Button
+              type="submit"
+              size="lg"
+              className="w-full"
+              disabled={needed.length > 0 || submit.isPending}
+            >
+              {submit.isPending ? t('desk:form.sending') : t('desk:form.submit')}
+            </Button>
+            <Button variant="ghost" onClick={home}>
+              {t('common:action.cancel')}
+            </Button>
+          </div>
+        </Sheet>
+      </form>
+    </JourneyLayout>
   )
 }
