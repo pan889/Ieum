@@ -14,12 +14,18 @@ are the production overrides.
 docker compose -f docker-compose.yml -f deploy/compose/prod.yml up -d
 ```
 
-This path **doesn't run migrations for you.** Run this once after it's up:
+This path **doesn't run migrations or the seed for you.** Run these after it's up:
 
 ```bash
 docker compose -f docker-compose.yml -f deploy/compose/prod.yml \
     run --rm api alembic -c alembic.ini upgrade head
+docker compose -f docker-compose.yml -f deploy/compose/prod.yml \
+    run --rm api python -m ieum.cli seed
 ```
+
+The seed creates the first admin from `SEED_ADMIN_EMAIL` and
+`SEED_ADMIN_PASSWORD` in `.env`. If the password is empty, or still the value from
+`.env.example`, it creates no admin and logs the reason.
 
 | File | Purpose |
 |---|---|
@@ -35,10 +41,10 @@ That beats quietly running on wrong defaults.
 |---|---|---|
 | `IEUM_SECRET_KEY` | The root from which the application's encryption keys are derived | `make secret` |
 | `IEUM_BASE_URL` | The app URL people type into their browser. Used for links in emails and as the SSO return address | `https://ieum.example.com` |
-| `IEUM_S3_PUBLIC_ENDPOINT_URL` | The storage URL **as the browser sees it** | `https://files.example.com` |
+| `IEUM_S3_PUBLIC_ENDPOINT_URL` | The storage URL **as the browser sees it**. Usually the same as `IEUM_BASE_URL` (see below) | `https://ieum.example.com` |
 | `IEUM_WEB_ORIGINS` | Web origins the API and storage accept (CORS) | `https://ieum.example.com` |
 | `IEUM_DB_PASSWORD` | The Postgres password (the development default `postgres` is not carried over) | `make secret` |
-| `IEUM_S3_ACCESS_KEY`, `IEUM_S3_SECRET_KEY` | Keys for the bundled MinIO (`minioadmin` is not carried over) | |
+| `IEUM_S3_ACCESS_KEY`, `IEUM_S3_SECRET_KEY` | Keys for the bundled MinIO. While the key is still `minioadmin`, attachments are blocked with a 503 | `make secret` |
 | `IEUM_SMTP_HOST` | The mail server. **To leave it empty, write `IEUM_SMTP_HOST=`** (meaning "don't send mail") | `smtp.example.com` |
 
 Mail also takes `IEUM_SMTP_PORT` (default 587), `IEUM_SMTP_TLS` (default true),
@@ -47,8 +53,15 @@ Mail also takes `IEUM_SMTP_PORT` (default 587), `IEUM_SMTP_TLS` (default true),
 production override didn't replace it, every invitation and notification email in
 production landed in mailpit's inbox and reached no one — without a single error.
 That's why it now **stops before starting if you don't set it.** If you created
-`.env` by copying `.env.example`, be sure to change the `IEUM_SMTP_HOST=localhost`
-in it.
+`.env` by copying the `.env.example` of 1.2.2 or earlier, change or remove the
+development values in it (`IEUM_SMTP_HOST=localhost`, `IEUM_SMTP_PORT=1025`,
+`IEUM_SMTP_TLS=false`, `IEUM_TRUSTED_PROXY_HOPS=1`).
+
+`IEUM_TRUSTED_PROXY_HOPS` (default 2) is the number of proxies trusted when
+reading the client's IP address. It counts the nginx in `web` and one TLS proxy in
+front of it, so if you serve port 80 directly with no proxy, set it to 1. A wrong
+value breaks the login limit —
+[here's why](../install/README.md#putting-a-proxy-in-front).
 
 There are also values the production override **deliberately ignores**:
 
@@ -70,6 +83,13 @@ attachments **directly** to storage (the bytes never pass through the server). I
 presigned URLs are signed with the address seen from inside the containers
 (`http://minio:9000`), the browser can't resolve that host. So you give one
 address for the server and another for the browser.
+
+MinIO's port isn't published. Instead, the nginx in `web` passes the bucket path
+(`/ieum-attachments/`, or your bucket's name if you changed `IEUM_S3_BUCKET`)
+through to storage. So this value can simply be the app URL. If you want to serve
+attachments from another name (`https://files.example.com`), point that name at
+**port 80 of `web`** too, and make sure the proxy in front changes neither the
+Host header nor the path — the signature covers both.
 
 You can't change MinIO's CORS with `mc cors set` — MinIO doesn't implement S3's
 CORS API. The `MINIO_API_CORS_ALLOW_ORIGIN` environment variable is the only way.

@@ -19,10 +19,11 @@ secret: ## IEUM_SECRET_KEY 용 무작위 문자열 생성
 
 .PHONY: bootstrap
 bootstrap: ## 최초 세팅: 의존성 + 인프라 + 마이그레이션 + 시드
-	@test -f .env || (cp .env.example .env && \
-		python3 -c "import re,secrets,pathlib; p=pathlib.Path('.env'); \
-		p.write_text(re.sub(r'^IEUM_SECRET_KEY=.*$$','IEUM_SECRET_KEY='+secrets.token_urlsafe(48),p.read_text(),flags=re.M))" && \
-		echo ".env 생성 및 IEUM_SECRET_KEY 자동 발급 완료")
+	@test -f .env || cp .env.example .env
+	# 손으로 베낀 `.env` 도 본다. 빈 칸만 채우고 이미 적힌 키는 안 건드린다.
+	@! grep -q '^IEUM_SECRET_KEY=$$' .env || (python3 -c "import re,secrets,pathlib; p=pathlib.Path('.env'); \
+		p.write_text(re.sub(r'^IEUM_SECRET_KEY=$$','IEUM_SECRET_KEY='+secrets.token_urlsafe(48),p.read_text(),flags=re.M))" && \
+		echo ".env 에 IEUM_SECRET_KEY 자동 발급 완료")
 	uv sync --project $(API)
 	pnpm install
 	$(COMPOSE) up -d postgres redis minio mailpit

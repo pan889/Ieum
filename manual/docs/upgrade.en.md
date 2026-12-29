@@ -23,9 +23,21 @@ On Kubernetes the migration and the seed run automatically as hook Jobs —
 
 ## Previewing migrations first
 
+This prints only the SQL between your current version and the new one. Run it with
+the new image, before anything is applied to the database.
+
 ```bash
-docker compose exec api alembic upgrade head --sql > migration.sql
+# One-line installer: before upgrading, in the install directory
+IEUM_VERSION=<new-version> docker compose run --rm --no-deps -T migrate sh -c \
+  'alembic upgrade "$(alembic current 2>/dev/null | cut -d" " -f1):head" --sql' > migration.sql
+
+# Built from source: after `up -d`, before `alembic upgrade head`
+docker compose exec -T api sh -c \
+  'alembic upgrade "$(alembic current 2>/dev/null | cut -d" " -f1):head" --sql' > migration.sql
 ```
+
+If you leave out the starting point and run just `upgrade head --sql`, it starts
+**from an empty database** and prints SQL that creates every table you already have.
 
 If a version adds an index to a large table, you'll see it in this file ahead of time.
 

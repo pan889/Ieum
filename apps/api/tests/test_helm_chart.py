@@ -311,6 +311,62 @@ class TestExtrasDoNotCollide:
                     assert "IEUM_SMTP_PASSWORD" in names, doc["metadata"]["name"]
 
 
+class TestPodsFollowTheirSettings:
+    """환경변수는 파드가 뜰 때 한 번 읽는다. 파드 템플릿이 안 바뀌면 `helm upgrade`
+    는 성공하는데 앱은 옛 값으로 계속 돈다."""
+
+    @staticmethod
+    def _annotations(values: dict[str, Any], tmp_path: Path, name: str) -> dict[str, str]:
+        template = _find(_render(values, tmp_path), "Deployment", name)["spec"]["template"]
+        found = template["metadata"]["annotations"]
+        assert isinstance(found, dict)
+        return found
+
+    @pytest.mark.parametrize("name", ["r-ieum-api", "r-ieum-worker"])
+    @pytest.mark.parametrize(
+        "change",
+        [{"databaseUrl": "postgresql+asyncpg://u:new@db/ieum"}, {"extra": {"IEUM_SMTP_USER": "u"}}],
+        ids=["given-key", "extra-key"],
+    )
+    def test_a_changed_secret_rolls_the_pods(
+        self, name: str, change: dict[str, Any], tmp_path: Path
+    ) -> None:
+        before = self._annotations(VARIANTS["values-secrets"], tmp_path, name)
+        changed = _merge(VARIANTS["values-secrets"], {"secrets": change})
+        assert self._annotations(changed, tmp_path, name) != before
+        # 안 바꿨는데 굴러가지도 않는다.
+        assert self._annotations(VARIANTS["values-secrets"], tmp_path, name) == before
+
+    def test_an_outside_secret_has_no_checksum(self, tmp_path: Path) -> None:
+        """내용을 못 보는 것에 체크섬을 달면 지켜지는 것처럼 보인다."""
+        found = self._annotations(VARIANTS["existing-secret"], tmp_path, "r-ieum-api")
+        assert "checksum/secret" not in found
+
+
+class TestNumbersReachTheApp:
+    def test_large_numbers_are_not_written_as_exponents(self, tmp_path: Path) -> None:
+        """`1.2096e+06` 은 앱이 정수로 못 읽어 기동하지 못한다."""
+        extra = {
+            "IEUM_REFRESH_TOKEN_TTL_SECONDS": 1209600,
+            "IEUM_RATIO": 0.5,
+            "IEUM_FLAG": True,
+            "IEUM_TEXT": "0012",
+        }
+        values = _merge(
+            VARIANTS["values-secrets"],
+            {"config": {"extra": extra}, "secrets": {"extra": {"IEUM_PIN": 12345678}}},
+        )
+        docs = _render(values, tmp_path)
+        data = _find(docs, "ConfigMap", "r-ieum-config")["data"]
+        assert {key: data[key] for key in extra} == {
+            "IEUM_REFRESH_TOKEN_TTL_SECONDS": "1209600",
+            "IEUM_RATIO": "0.5",
+            "IEUM_FLAG": "true",
+            "IEUM_TEXT": "0012",
+        }
+        assert _find(docs, "Secret", "r-ieum-secrets")["stringData"]["IEUM_PIN"] == "12345678"
+
+
 class TestTheIngressOnlyOpensRealPaths:
     def test_paths_to_the_api_exist_in_the_app(self, tmp_path: Path) -> None:
         """`/vcs` 가 API 로 가고 있었다. 앱에는 그 경로가 없다 — 웹훅은

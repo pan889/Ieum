@@ -165,11 +165,27 @@ SP 키. 백업이 아니라 비밀 관리의 일이지만, 잊으면 복구가 �
 
 ### 뜨는 방법
 
-```console
+**compose 로 깐 설치본**은 DB 와 스토리지의 포트를 밖으로 안 연다. 컨테이너 안의
+도구를 쓴다. 설치 자리에서 친다(버킷 이름을 바꿨으면 `ieum-attachments` 를 고친다):
+
+```bash
+day=$(date +%F)
 # Postgres — 커스텀 포맷(-Fc). 병렬 복원과 선택 복원이 된다.
-pg_dump -h $HOST -U $USER -d ieum -Fc -f ieum-$(date +%F).dump
+docker compose exec -T postgres pg_dump -U postgres -d ieum -Fc > ieum-$day.dump
 
 # 첨부 — 버킷 통째로.
+docker compose run --rm --no-deps -T -v "$PWD/attachments-$day:/backup" \
+  --entrypoint /bin/sh minio-init -c \
+  'mc alias set s http://minio:9000 "$MC_USER" "$MC_PASSWORD" >/dev/null && mc mirror --overwrite s/ieum-attachments /backup'
+
+# 비밀 — IEUM_SECRET_KEY 가 여기 있다. 덤프와 **다른 곳에** 둔다.
+cp -p .env env-$day
+```
+
+**Postgres 와 S3 를 따로 쓴다면** 바로 붙어서 뜬다:
+
+```console
+pg_dump -h $HOST -U $USER -d ieum -Fc -f ieum-$(date +%F).dump
 aws s3 sync s3://ieum-attachments ./attachments-$(date +%F)/
 ```
 
@@ -177,6 +193,36 @@ aws s3 sync s3://ieum-attachments ./attachments-$(date +%F)/
 필요가 없다.
 
 ### 되돌리는 방법
+
+**새 이름의 DB 에 먼저 붓고, 확인한 뒤에 바꿔 끼운다.** 돌던 DB 위에 바로 부으면
+실패했을 때 돌아갈 곳이 없다. compose 로 깐 설치본에서:
+
+```bash
+day=2026-09-07
+# 1. 옆에 복원한다. 앱은 아직 옛 DB 로 돈다.
+docker compose exec -T postgres createdb -U postgres ieum_restored
+docker compose exec -T postgres pg_restore -U postgres -d ieum_restored --no-owner < ieum-$day.dump
+
+# 2. 앱을 세우고 이름을 바꿔 끼운다. 옛 DB 는 ieum_old 로 남는다.
+docker compose stop api worker web
+docker compose exec -T postgres psql -U postgres \
+  -c 'ALTER DATABASE ieum RENAME TO ieum_old' \
+  -c 'ALTER DATABASE ieum_restored RENAME TO ieum'
+
+# 3. 첨부를 되돌리고 띄운다.
+docker compose run --rm --no-deps -T -v "$PWD/attachments-$day:/backup" \
+  --entrypoint /bin/sh minio-init -c \
+  'mc alias set s http://minio:9000 "$MC_USER" "$MC_PASSWORD" >/dev/null && mc mirror --overwrite /backup s/ieum-attachments'
+docker compose up -d
+```
+
+`.env` 의 `IEUM_SECRET_KEY` 가 **백업을 뜰 때의 것**이어야 한다. 새 기계라면 백업한
+`.env` 를 설치 자리에 먼저 놓고 `./install.sh` 로 같은 판을 깐 뒤 위를 친다. 소스에서
+빌드한 스택이면 `docker compose` 뒤에 `-f docker-compose.yml -f deploy/compose/prod.yml`
+을 붙이고, 덤프가 앞 판의 것이면 `alembic upgrade head` 도 친다(한 줄 설치본은 뜰 때
+알아서 한다). 잘 도는 것을 본 뒤에 `ieum_old` 를 지운다.
+
+Postgres 와 S3 를 따로 쓴다면:
 
 ```console
 createdb -h $HOST -U $USER ieum_restored
@@ -190,7 +236,8 @@ aws s3 sync ./attachments-2026-09-07/ s3://ieum-attachments
 ### 되돌려 본 적 없는 백업은 백업이 아니다
 
 **분기에 한 번은 실제로 복원해 본다.** 스크래치 DB 에 복원하고 세 가지를
-확인한다.
+확인한다. compose 로 깐 설치본이면 `psql` 자리에
+`docker compose exec -T postgres psql -U postgres` 를 쓴다.
 
 ```console
 # 1. 행이 다 왔는가

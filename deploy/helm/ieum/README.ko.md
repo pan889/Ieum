@@ -46,7 +46,8 @@ helm install ieum ./deploy/helm/ieum \
 
 첫 관리자의 비밀번호를 안 주면 시드가 "비밀번호가 없다" 는 로그 한 줄만 남기고
 지나간다 — SSO 를 아직 안 붙인 설치에는 들어갈 계정이 없다. 들어가서 비밀번호를
-바꾼 뒤에는 값을 지워도 된다(이미 있는 사람은 시드가 건드리지 않는다).
+바꾼 뒤에는 값을 지워도 된다(이미 있는 사람의 비밀번호는 시드가 건드리지 않고,
+관리자 역할은 계정을 만들 때와 전역 관리자가 아무도 없을 때만 준다).
 
 ## 이 차트가 만들지 않는 것
 
@@ -83,6 +84,15 @@ kubectl create secret generic ieum-secrets \
 
 앞의 셋은 반드시 있어야 한다. 스토리지 열쇠 둘과 `SEED_ADMIN_PASSWORD` 는 없어도
 파드가 뜬다(`optional`) — IAM 역할로 붙는 S3 와, 관리자가 이미 있는 설치를 위해서다.
+
+**이 Secret 의 내용을 바꾸면 파드를 직접 다시 굴린다.** 환경변수는 파드가 뜰 때 한 번
+읽고, 차트는 밖에 있는 Secret 이 바뀐 것을 모른다:
+
+```sh
+kubectl rollout restart deployment/<릴리스>-ieum-api deployment/<릴리스>-ieum-worker
+```
+
+값으로 준 비밀과 `config` 는 `helm upgrade` 가 알아서 다시 굴린다.
 
 `secrets.secretKey` 처럼 값으로 주는 길도 열어 두었지만, 그것은 개발용이다.
 값으로 준 비밀은 릴리스 이력에 남고 `helm get values` 로 되읽힌다 — 그 순간

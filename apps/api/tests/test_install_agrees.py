@@ -359,6 +359,88 @@ class TestTheProdOverrideActuallyOverrides:
         }
         assert all(not values for values in leaked.values()), leaked
 
+    def test_the_first_admin_reaches_the_seed(self) -> None:
+        """시드는 api 컨테이너 안에서 돌린다. 안 넘기면 관리자 없이 끝난다."""
+        env = self._merged(SEED_ADMIN_EMAIL="ops@example.com", SEED_ADMIN_PASSWORD="first-key-1")[
+            "services"
+        ]["api"]["environment"]
+        assert env["SEED_ADMIN_EMAIL"] == "ops@example.com"
+        assert env["SEED_ADMIN_PASSWORD"] == "first-key-1"
+
+    @pytest.mark.parametrize("bucket", [None, "company-files"])
+    def test_the_browser_can_reach_storage(self, bucket: str | None) -> None:
+        """스토리지 포트를 닫았으므로 web 이 버킷 경로를 넘겨야 한다.
+
+        안 넘기면 올리기는 405, 받기는 index.html 이다. 경로는 앱이 쓰는 버킷
+        이름과 같아야 한다 — presigned 서명에 경로가 들어간다.
+        """
+        merged = self._merged(IEUM_S3_BUCKET=bucket)
+        mounted = {c["source"]: c["target"] for c in merged["services"]["web"]["configs"]}
+        assert mounted["attachments-proxy"].startswith("/etc/nginx/ieum-extra/")
+        content = merged["configs"]["attachments-proxy"]["content"]
+        used = merged["services"]["api"]["environment"]["IEUM_S3_BUCKET"]
+        assert used == (bucket or "ieum-attachments")
+        assert f"location /{used}/ {{" in content
+        assert "proxy_pass http://minio:9000;" in content
+        # `$host` 는 포트를 떼서 서명이 안 맞는다.
+        assert content.replace("$$", "$").count("proxy_set_header Host $http_host;") == 1
+
+    def test_the_example_env_does_not_carry_development_values(self) -> None:
+        """`.env.example` 을 베껴 비밀만 채운 운영 스택에 개발용 값이 남으면 안 된다."""
+        pairs = dict(
+            line.split("=", 1)
+            for line in (REPO / ".env.example").read_text(encoding="utf-8").splitlines()
+            if "=" in line and not line.startswith("#")
+        )
+        for key, value in self.OPERATOR_ENV.items():
+            if key.startswith("IEUM_S3_") or key == "SEED_ADMIN_PASSWORD":
+                continue
+            # 운영자가 꼭 정해야 하는 것은 비어 있어야 compose 가 멈춰 세운다.
+            assert not pairs.get(key), f"{key} 가 .env.example 에 채워져 있다(예: {value})"
+        env = self._merged(**{**pairs, **self.OPERATOR_ENV})["services"]["api"]["environment"]
+        assert env["IEUM_SMTP_PORT"] == "587"
+        assert env["IEUM_SMTP_TLS"] == "true"
+        assert env["IEUM_TRUSTED_PROXY_HOPS"] == "2"
+
+
+class TestTheInstallBundleAsksForTheProxyCount:
+    def test_it_does_not_start_on_a_guess(self) -> None:
+        """1.2.1 이하로 깐 `.env` 에는 홉 줄이 없다.
+
+        기본값을 두면 어느 쪽이든 누군가의 로그인 제한이 깨지고, 그것은 조용하다.
+        """
+        import os
+        import shutil
+
+        docker = shutil.which("docker")
+        if docker is None:
+            pytest.skip("docker 가 없다")
+        env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith("IEUM_")},
+            "IEUM_VERSION": "0.0.0",
+            "IEUM_PUBLIC_URL": "http://localhost:8080",
+            "IEUM_SECRET_KEY": "x" * 32,
+            "IEUM_DB_PASSWORD": "db",
+            "IEUM_S3_ACCESS_KEY": "access",
+            "IEUM_S3_SECRET_KEY": "secret",
+        }
+
+        def config(**extra: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(  # noqa: S603 - 인자가 전부 우리가 적은 상수다
+                [docker, "compose", "-f", str(INSTALL_COMPOSE), "config", "--quiet"],
+                env={**env, **extra},
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+
+        missing = config()
+        assert missing.returncode != 0
+        assert "IEUM_TRUSTED_PROXY_HOPS" in missing.stderr
+        assert "install.sh" in missing.stderr, "무엇을 해야 하는지 말하지 않는다"
+        done = config(IEUM_TRUSTED_PROXY_HOPS="1")
+        assert done.returncode == 0, done.stderr
+
 
 class TestEveryInstallerSettingReachesTheApp:
     """**`.env` 에 적어 주는 값은 compose 가 넘겨야 한다.**
@@ -643,6 +725,51 @@ class TestTheInstallerPullsWhatTheReleasePushes:
         assert "release-notes.py" in guard_steps, "guard 가 CHANGELOG 절을 안 본다"
         # 그 검사가 이미지보다 **앞선다**는 것이 요점이다.
         assert workflow["jobs"]["images"]["needs"] == "guard"
+
+    def test_a_manual_run_tags_its_commit_before_pushing_images(self, tmp_path: Path) -> None:
+        """손으로 돌리다 이미지 단계에서 멈추면 이미지만 나가고 태그는 없었다.
+
+        그 뒤 다른 커밋에서 같은 판을 돌리면 guard 가 볼 태그가 없어 지나가고,
+        이미 나간 이미지를 덮어썼다. 태그 단계를 **실제로 돌려** 지금 커밋을
+        붙이는지 본다(`gh` 는 가짜다).
+        """
+        import os
+
+        steps = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["guard"][
+            "steps"
+        ]
+        tagging = [i for i, step in enumerate(steps) if "/git/refs" in str(step.get("run", ""))]
+        assert tagging == [len(steps) - 1], "검사가 다 끝난 뒤에 한 번 붙여야 한다"
+        step = steps[-1]
+        # 태그를 밀어 돌린 경우와 같은 커밋에서 다시 돌리는 경우는 이미 있다.
+        checked = next(s for s in steps if s.get("id") == "existing")
+        assert step["if"] == "steps.existing.outputs.tagged == ''"
+        assert 'echo "tagged=$tagged" >> "$GITHUB_OUTPUT"' in checked["run"]
+
+        log = tmp_path / "gh.log"
+        for name, body in (
+            ("gh", f"printf '%s\\n' \"$@\" > '{log}'"),
+            ("git", "echo abc123"),
+        ):
+            fake = tmp_path / name
+            fake.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            fake.chmod(0o755)
+        done = subprocess.run(  # noqa: S603 - 인자가 전부 우리가 적은 것이다
+            ["/bin/bash", "-c", step["run"]],
+            env={
+                "PATH": f"{tmp_path}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                "GITHUB_REPOSITORY": "owner/repo",
+                "RELEASE_TAG": "v9.9.9",
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert done.returncode == 0, done.stderr
+        sent = log.read_text(encoding="utf-8").splitlines()
+        assert "repos/owner/repo/git/refs" in sent
+        assert "ref=refs/tags/v9.9.9" in sent
+        assert "sha=abc123" in sent
 
     def test_the_notes_use_the_same_extractor(self) -> None:
         """규칙이 두 벌이면 한쪽만 고쳐지는 날이 온다."""
