@@ -470,7 +470,21 @@ class Room:
     async def _listen(self) -> None:
         pubsub = self._redis.pubsub()
         await pubsub.subscribe(channel_for(self.page_id))
-        # **구독한 뒤에 인사한다.** 먼저 인사하면 남들의 답을 놓친다.
+        try:
+            async for raw in pubsub.listen():
+                kind = raw.get("type")
+                if kind == "subscribe":
+                    # `subscribe()` 는 명령을 보내기만 한다. **걸렸다는 답을 보고**
+                    # 인사해야 한다 — 먼저 물으면 남들의 답을 놓친다.
+                    await self._greet()
+                elif kind == "message":
+                    self._apply_remote(bytes(raw["data"]))
+        finally:
+            with contextlib.suppress(Exception):
+                await pubsub.aclose()  # type: ignore[no-untyped-call]
+
+    async def _greet(self) -> None:
+        """구독이 막 걸렸다. 서로가 놓친 것을 맞춘다."""
         await self._publish(HELLO)
         # **그리고 문서를 달라고 한다.** 이 방은 DB 스냅샷에서 출발하는데,
         # 스냅샷은 다른 프로세스가 **아직 저장하지 않은 편집**을 모른다(저장은
@@ -481,14 +495,10 @@ class Room:
         # 던지는 것은 **상태 벡터**(SyncStep1) 다: "내가 여기까지 안다, 없는
         # 것을 달라." 답(SyncStep2)은 `_apply_remote` 가 채널로 되돌린다.
         await self._publish(create_sync_message(self._doc))
-        try:
-            async for raw in pubsub.listen():
-                if raw.get("type") != "message":
-                    continue
-                self._apply_remote(bytes(raw["data"]))
-        finally:
-            with contextlib.suppress(Exception):
-                await pubsub.aclose()  # type: ignore[no-untyped-call]
+        # **내 것도 내놓는다.** 묻기만 하면 받는 쪽은 나뿐이다: 내 구독이 걸리기
+        # 전에 이 방에 친 글과, 그 사이에 나온 남의 물음은 아무도 못 들었다.
+        # 이미 아는 업데이트는 받는 쪽에서 아무 일도 안 한다.
+        await self._publish(_sync_update(self._doc.get_update()))
 
     def _apply_remote(self, message: bytes) -> None:
         if not message:
