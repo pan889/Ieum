@@ -330,6 +330,19 @@ class TestTheWordFile:
         found = [text for _style, text in _docx_paragraphs(to_docx(_paper("::toc\n")))]
         assert any("toc" in text and "화면에서" in text for text in found)
 
+    def test_a_callout_is_not_dropped(self) -> None:
+        """강조 상자는 토큰 하나로 온다. 안 펼치면 **경고문만 빠진 문서**가 나간다."""
+        body = ":::warning\n먼저 **백업**한다.\n\n- 디스크\n\n```\npg_dump\n```\n:::\n"
+        found = _docx_paragraphs(to_docx(_paper(body)))
+        assert ("IntenseQuote", "먼저 백업한다.") in found
+        assert ("ListBullet", "디스크") in found
+        assert any(text == "pg_dump" for _style, text in found)
+
+    def test_a_quote_keeps_its_code(self) -> None:
+        found = _docx_paragraphs(to_docx(_paper("> 이렇게 한다\n>\n> ```\n> make\n> ```\n")))
+        assert ("IntenseQuote", "이렇게 한다") in found
+        assert any(text == "make" for _style, text in found)
+
     def test_chapters_are_separated_by_page_breaks(self) -> None:
         data = to_docx(
             Paper(

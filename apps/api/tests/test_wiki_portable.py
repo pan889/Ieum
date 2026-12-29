@@ -154,6 +154,42 @@ class TestFrontMatter:
         parsed = parse_document("---\ntitle: T\nlabels: [x]\nother: keep\n---\n\nbody")
         assert parsed.front_matter == {"other": "keep"}
 
+    def test_every_value_fits_in_json(self) -> None:
+        """YAML 은 날짜 모양을 날짜 객체로 읽는다. 저장하는 칸은 JSONB 다."""
+        parsed = parse_document(
+            "---\ntitle: T\ndate: 2026-01-01\nat: 2026-01-01T09:30:00+09:00\n"
+            "tags: !!set {a}\nlimit: .inf\n1: 숫자 이름\nn: 3\n---\n\nbody"
+        )
+        assert json.loads(json.dumps(parsed.front_matter, allow_nan=False)) == {
+            "date": "2026-01-01",
+            "at": "2026-01-01T09:30:00+09:00",
+            "tags": ["a"],
+            "limit": "inf",
+            "1": "숫자 이름",
+            "n": 3,
+        }
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            "date: 2026-13-45",
+            # 자기 자신을 가리키는 별칭.
+            "a: &a [*a]",
+            "a: " + "[" * 2000 + "]" * 2000,
+            # 몇 줄로 수십억 개.
+            "a: &a [1,1,1,1,1,1,1,1,1,1]\n"
+            + "\n".join(
+                f"{n}: &{n} [{','.join([f'*{p}'] * 10)}]"
+                for p, n in zip("abcdefgh", "bcdefghi", strict=True)
+            ),
+        ],
+        ids=["날짜가 아닌 날짜", "자기를 품은 별칭", "겹친 괄호", "불어나는 별칭"],
+    )
+    def test_a_header_that_cannot_be_stored_is_refused(self, header: str) -> None:
+        with pytest.raises(ValidationError) as exc:
+            parse_document(f"---\n{header}\n---\n\n본문")
+        assert exc.value.code == "wiki.invalid_front_matter"
+
 
 class TestArchive:
     def _zip(self, files: dict[str, bytes]) -> bytes:

@@ -11,12 +11,15 @@ M2 완료 조건이 여기 걸려 있다: 임의의 `.md` 묶음을 올려 그�
 from __future__ import annotations
 
 import io
+import json
+import math
 import posixpath
 import re
 import unicodedata
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any
 from urllib.parse import quote, unquote
 from uuid import UUID
@@ -42,6 +45,9 @@ MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
 MAX_EXPORT_ASSET_BYTES = 40 * 1024 * 1024
 #: 뺀 첨부를 적어 두는 파일.
 SKIPPED_MANIFEST = "_SKIPPED_ATTACHMENTS.txt"
+
+#: front matter 안의 값 개수. 사람이 쓰는 머리글은 여기 근처에도 안 온다.
+MAX_FRONT_MATTER_NODES = 5000
 
 _MD_SUFFIXES = (".md", ".markdown")
 
@@ -115,16 +121,53 @@ def _split_front_matter(text: str) -> tuple[dict[str, Any], str]:
         return {}, text
     try:
         loaded = yaml.safe_load(match.group(1))
-    except yaml.YAMLError as exc:
+        # 스칼라나 목록이 오면 메타데이터가 아니다. 본문으로 되돌린다.
+        if not isinstance(loaded, dict):
+            return {}, text
+        return _plain(loaded, [MAX_FRONT_MATTER_NODES]), text[match.end() :]
+    # `2026-13-45` 처럼 날짜 모양이지만 날짜가 아닌 값은 `ValueError` 로, 자기를
+    # 품은 별칭이나 끝없이 겹친 괄호는 `RecursionError` 로 온다.
+    except (yaml.YAMLError, ValueError, RecursionError) as exc:
         raise ValidationError(
             "front matter 를 읽을 수 없다.",
             code="wiki.invalid_front_matter",
             details={"reason": str(exc)[:200]},
         ) from exc
-    # 스칼라나 목록이 오면 메타데이터가 아니다. 본문으로 되돌린다.
-    if not isinstance(loaded, dict):
-        return {}, text
-    return loaded, text[match.end() :]
+
+
+def _plain(value: Any, budget: list[int]) -> Any:
+    """YAML 값을 JSON 에 담기는 것으로. front matter 는 JSONB 칸에 산다.
+
+    YAML 은 `date: 2026-01-01` 을 날짜 객체로 읽는다. 그대로 저장하면 흔한
+    머리글 한 줄에 가져오기가 통째로 실패한다. 별칭(`*a`)은 자기 자신을
+    가리킬 수도 있고 몇 줄로 수백만 개가 되기도 하므로 센다.
+    """
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise ValidationError(
+            "front matter 가 너무 크다.",
+            code="wiki.invalid_front_matter",
+            details={"max": MAX_FRONT_MATTER_NODES},
+        )
+    if isinstance(value, dict):
+        return {_plain_key(k, budget): _plain(v, budget) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_plain(v, budget) for v in value]
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, str):
+        # Postgres 는 NUL 을 못 담는다.
+        return value.replace("\x00", "")
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    return str(value)
+
+
+def _plain_key(key: Any, budget: list[int]) -> str:
+    plain = _plain(key, budget)
+    return plain if isinstance(plain, str) else json.dumps(plain, ensure_ascii=False)
 
 
 def _string_or_none(value: Any) -> str | None:

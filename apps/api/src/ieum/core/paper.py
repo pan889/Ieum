@@ -41,7 +41,7 @@ from functools import lru_cache
 from typing import Any
 
 from ieum.core.logging import get_logger
-from ieum.core.markdown import to_html
+from ieum.core.markdown import parser, to_html
 from ieum.core.markdown.directives import LEAF_NAMES, parse_leaf
 
 log = get_logger(__name__)
@@ -363,8 +363,6 @@ def to_docx(paper: Paper) -> bytes:
 
 
 def _write_body(document: Any, body: str, assets: Mapping[str, Asset]) -> None:
-    from ieum.core.markdown import parser
-
     tokens = parser().parse(body)
     _write_blocks(document, tokens, 0, len(tokens), assets, depth=0, ordered=False)
 
@@ -430,13 +428,17 @@ def _write_blocks(
 
         if kind == "blockquote_open":
             close = _matching(tokens, index, end)
-            # 인용 안의 문단은 인용 스타일로 나가야 한다. 깊이는 목록과
-            # 별개이므로 0 으로 두고 스타일만 바꿔 쓴다.
-            for inner in range(index + 1, close):
-                if tokens[inner].type == "inline":
-                    paragraph = document.add_paragraph(style="Intense Quote")
-                    _write_runs(document, paragraph, tokens[inner].children or [], assets)
+            _write_quoted(document, tokens, index + 1, close, assets)
             index = close + 1
+            continue
+
+        if kind == "colon_fence":
+            # 강조 상자의 안쪽은 따로 해석해야 하는 마크다운이다
+            # (`dialect.render_colon_fence`). 토큰 하나로 오므로 안 펼치면
+            # 경고문이 통째로 빠진 문서가 나간다.
+            inside = parser().parse(token.content)
+            _write_quoted(document, inside, 0, len(inside), assets)
+            index += 1
             continue
 
         if kind in {"fence", "code_block"}:
@@ -458,6 +460,20 @@ def _write_blocks(
             continue
 
         index += 1
+
+
+def _write_quoted(
+    document: Any, tokens: list[Any], start: int, end: int, assets: Mapping[str, Asset]
+) -> None:
+    """인용·강조 상자의 안쪽. 평소대로 쓰고 **보통 문단만** 인용 스타일로 바꾼다.
+
+    글자만 골라 쓰면 그 안의 코드 블록과 표가 사라진다.
+    """
+    written = len(document.paragraphs)
+    _write_blocks(document, tokens, start, end, assets, depth=0, ordered=False)
+    for paragraph in document.paragraphs[written:]:
+        if paragraph.style.name == "Normal":
+            paragraph.style = "Intense Quote"
 
 
 def _matching(tokens: list[Any], open_at: int, end: int) -> int:

@@ -112,6 +112,9 @@ class NewPage:
     publish: bool = False
     #: `page`(트리) 또는 `blog`(날짜순). 블로그 글은 부모를 갖지 않는다.
     kind: str = "page"
+    #: 이 문서에 걸린 제한을 물려받는다(복사). **만들면서 건다** — 만든 뒤에
+    #: 걸면 색인과 알림이 제한 없는 문서로 먼저 나가, 못 볼 사람에게 제목이 간다.
+    restrictions_from: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -488,6 +491,10 @@ class PageService:
         title = self._validate_title(payload.title)
         body = self._validate_body(payload.body)
         kind = self._validate_kind(payload.kind)
+        # **이동과 줄을 선다.** 아래는 부모의 경로를 읽어 자기 경로를 짓고, 상속된
+        # 제한도 그 경로로 찾는다. 그 사이 부모가 제한된 가지로 옮겨 가면 새 문서만
+        # 옛 경로에 남아 제한이 안 걸린다.
+        await self._pages.lock_tree(space.id)
         if kind == "blog":
             return await self._create_post(actor, space, title=title, payload=payload)
         parent = await self._resolve_parent(space.id, payload.parent_id)
@@ -517,6 +524,8 @@ class PageService:
             )
         )
         await self._s.flush()
+        if payload.restrictions_from is not None:
+            await self._copy_restrictions(payload.restrictions_from, page)
 
         version = await self._write_version(page, actor, title=title, body=body, message=None)
         if payload.publish:
@@ -668,7 +677,7 @@ class PageService:
         "밖에서 생긴 변경" 으로 방에 다시 넣으면 같은 글이 두 벌이 된다
         (`collab.reconcile` 주석에 실제로 그렇게 된 기록이 있다). 그래서 방을
         거칠 수 있는 경로는 꺼진 채로 두고, 방을 거칠 수 없는 경로(체크,
-        복원)가 켠다.
+        복원, API 토큰)가 켠다.
         """
         page = await self._require_page(page_id)
         await self._perms.require(
@@ -878,8 +887,6 @@ class PageService:
 
         parent = await self._resolve_parent(page.space_id, new_parent_id)
         if parent is not None:
-            # 새 부모도 같다. 세션이 이미 들고 있던 객체면 옛 경로가 남아 있다.
-            await self._s.refresh(parent)
             if parent.id == page.id:
                 raise ValidationError("자기 자신 아래로 옮길 수 없다.", code="wiki.move_into_self")
             # 후손 아래로 옮기면 트리가 끊긴 고리가 된다.
@@ -933,6 +940,9 @@ class PageService:
     async def archive(self, actor: Actor, page_id: UUID) -> PageView:
         """휴지통으로. 후손도 함께 간다 — 부모 없는 문서를 남기지 않는다."""
         page = await self._require_page(page_id)
+        # 줄을 안 서면 막 만들어지거나 옮겨 온 후손이 빠진다 (`create` 참조).
+        await self._pages.lock_tree(page.space_id)
+        await self._s.refresh(page)
         await self._perms.require(
             self._s, actor, perms.PAGE_DELETE, scope=Scope.space(page.space_id), subject=page
         )
@@ -968,6 +978,10 @@ class PageService:
     ) -> list[PageRestriction]:
         """열람·편집 제한을 통째로 바꾼다. 빈 목록이면 제한 해제."""
         page = await self._require_page(page_id)
+        # 막 만들어지는 후손은 아직 안 보여서, 줄을 안 서면 그 문서의 색인만
+        # 제한 없이 남는다.
+        await self._pages.lock_tree(page.space_id)
+        await self._s.refresh(page)
         await self._perms.require(
             self._s, actor, perms.PAGE_RESTRICT, scope=Scope.space(page.space_id), subject=page
         )
@@ -1427,6 +1441,8 @@ class PageService:
         알 수 없어진다. 지금 본문 하나가 복사본의 v1 이다.
         """
         source = await self._require_page(page_id)
+        await self._pages.lock_tree(source.space_id)
+        await self._s.refresh(source)
         await self._perms.require(
             self._s, actor, perms.PAGE_MOVE, scope=Scope.space(source.space_id), subject=source
         )
@@ -1480,7 +1496,7 @@ class PageService:
         self, actor: Actor, node: Page, *, parent: Page | None, title: str | None
     ) -> PageView:
         version = await self._current_version(node)
-        view = await self.create(
+        return await self.create(
             actor,
             NewPage(
                 space_id=node.space_id,
@@ -1490,17 +1506,11 @@ class PageService:
                 front_matter=dict(version.front_matter) if version else {},
                 labels=await self._labels.for_page(node.id),
                 publish=node.status == "published",
+                restrictions_from=node.id,
             ),
         )
-        await self._copy_restrictions(node, view.page)
-        # **제한을 옮긴 뒤에 색인을 다시 만든다.** `create` 는 제한이 아직
-        # 없는 상태에서 색인했으므로, 이 줄이 없으면 사본이 `restricted_to`
-        # 없이 색인에 남는다 — 문서를 열면 403 인데 검색에는 제목과 본문
-        # 발췌가 뜨는, 원본을 가린 의미가 사라진 상태다.
-        await self._rederive(view.page)
-        return view
 
-    async def _copy_restrictions(self, source: Page, target: Page) -> None:
+    async def _copy_restrictions(self, source_id: UUID, target: Page) -> None:
         """제한도 함께 옮긴다.
 
         안 옮기면 제한 걸린 문서를 복사하는 순간 **누구나 볼 수 있는 사본**이
@@ -1510,7 +1520,7 @@ class PageService:
         상위에서 물려받은 제한은 옮기지 않는다 — 그건 새 자리의 상위가 정한다.
         문서 **자신에게** 걸린 것만 따라간다.
         """
-        for rule in await self._restrictions.for_page(source.id):
+        for rule in await self._restrictions.for_page(source_id):
             self._restrictions.add(
                 PageRestriction(
                     page_id=target.id,
@@ -1703,8 +1713,10 @@ class PageService:
     async def _resolve_parent(self, space_id: UUID, parent_id: UUID | None) -> Page | None:
         if parent_id is None:
             return None
-        parent = await self._pages.get(parent_id)
-        if parent is None or parent.space_id != space_id:
+        # **지금 행을 읽는다.** 세션이 이미 든 객체에는 앞의 이동이 바꾸기 전의
+        # 경로가 남아 있을 수 있다. 부르는 쪽은 `lock_tree` 를 먼저 건다.
+        parent = await self._pages.get(parent_id, fresh=True)
+        if parent is None or parent.space_id != space_id or parent.is_archived:
             raise ValidationError("상위 문서를 찾을 수 없다.", code="wiki.parent_not_found")
         if parent.path.count("/") + 1 >= MAX_DEPTH:
             raise ValidationError(

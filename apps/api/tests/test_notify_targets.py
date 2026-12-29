@@ -70,6 +70,8 @@ class TestTheShapeCheck:
             "//example.com/",
             "http://",  # 호스트가 없다
             "http://example.com:포트/",
+            "http://a..b/",  # 빈 라벨
+            f"http://{'a' * 64}.example/",  # 라벨은 63자까지다
         ],
     )
     def test_it_refuses_what_is_not_a_web_address(self, url: str) -> None:
@@ -113,6 +115,20 @@ class TestPinning:
         # 대고 검사해야 한다.
         assert target.host_header == "93.184.216.34:8443"
         assert target.sni_hostname == "93.184.216.34"
+
+    @pytest.mark.parametrize("url", ["http://a..b/", f"http://{'a' * 64}.example/"])
+    async def test_a_name_that_cannot_be_one_is_just_a_bad_target(self, url: str) -> None:
+        """검사가 생기기 전에 저장된 주소가 있다. 다른 예외로 새면 배치가 죽는다."""
+        with pytest.raises(BlockedTargetError):
+            await pin(url, allow_private=False)
+
+    @pytest.mark.parametrize("allow_private", [True, False])
+    async def test_the_account_in_the_address_is_not_the_host(self, allow_private: bool) -> None:
+        """`Host` 에 실리면 비밀번호가 받는 쪽의 접근 로그에 남는다. 인증으로는
+        그대로 쓰여야 한다."""
+        target = await pin("https://user:pw@93.184.216.34/hook", allow_private=allow_private)
+        assert target.host_header == "93.184.216.34"
+        assert httpx.URL(target.url).userinfo == b"user:pw"
 
     async def test_the_setting_can_open_it_for_an_inside_receiver(self) -> None:
         target = await pin("http://localhost:6379/", allow_private=True)

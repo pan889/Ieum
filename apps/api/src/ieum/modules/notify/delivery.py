@@ -111,7 +111,9 @@ async def post(
     except Exception as exc:
         return DeliveryOutcome(ok=False, error=f"{type(exc).__name__}: {exc}"[:500])
 
-    excerpt = response.text[:EXCERPT_LIMIT] if response.text else None
+    # Postgres 는 NUL 을 못 받는다. 하나라도 섞이면 결과를 적는 커밋이 통째로
+    # 되돌아가, 같은 배치의 다른 웹훅까지 임대가 풀릴 때마다 다시 나간다.
+    excerpt = response.text.replace("\x00", "")[:EXCERPT_LIMIT] or None
     # 2xx 만 성공. 3xx 는 리다이렉트를 따라가지 않는다 — 웹훅 대상이 조용히
     # 바뀌는 경로가 되면 안 된다.
     return DeliveryOutcome(
