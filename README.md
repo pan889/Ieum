@@ -83,7 +83,7 @@ won't make `c` open a new issue.
 All you need is Docker and Compose (v2), and it's up with a single command.
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/pan889/Ieum/v1.2.2/deploy/install/install.sh
+curl -fsSLO https://raw.githubusercontent.com/pan889/Ieum/v1.2.3/deploy/install/install.sh
 sh install.sh --url https://ieum.example.com
 ```
 
@@ -91,7 +91,7 @@ The installer asks for **just one thing: the URL**. It generates the secret key,
 database password, and storage keys on the spot and writes them to `.env` (mode
 0600), migrates the schema, creates an admin account, and then prints the URL and
 the initial password. Upgrading is the same command
-(`sh install.sh --version 1.2.2`) — your existing secrets are kept, not regenerated.
+(`sh install.sh --version 1.2.3`) — your existing secrets are kept, not regenerated.
 
 **Only one port is exposed.** The UI, the API, and attachments are all served from
 the same origin, so when you put TLS in front there's exactly one thing to point

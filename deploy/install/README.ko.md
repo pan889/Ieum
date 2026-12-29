@@ -5,7 +5,7 @@
 한 줄이면 선다. Docker 와 Compose(v2)만 있으면 된다.
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/pan889/Ieum/v1.2.2/deploy/install/install.sh
+curl -fsSLO https://raw.githubusercontent.com/pan889/Ieum/v1.2.3/deploy/install/install.sh
 sh install.sh --url https://ieum.example.com
 ```
 
@@ -67,7 +67,7 @@ nginx 가 하나, 앞의 프록시가 하나다 — **프록시가 없으면 1, 
 ## 판 올리기
 
 ```bash
-sh install.sh --version 1.2.2
+sh install.sh --version 1.2.3
 ```
 
 비밀은 다시 만들지 않는다. `compose.yml` 은 **그 판의 것으로 갈아 끼운다** —

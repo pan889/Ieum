@@ -5,7 +5,7 @@
 One command brings it up. All you need is Docker and Compose (v2).
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/pan889/Ieum/v1.2.2/deploy/install/install.sh
+curl -fsSLO https://raw.githubusercontent.com/pan889/Ieum/v1.2.3/deploy/install/install.sh
 sh install.sh --url https://ieum.example.com
 ```
 
@@ -75,7 +75,7 @@ stops before starting anything; run `./install.sh` once more to fix that.
 ## Upgrading
 
 ```bash
-sh install.sh --version 1.2.2
+sh install.sh --version 1.2.3
 ```
 
 Secrets aren't regenerated. `compose.yml` is **replaced with the one from that

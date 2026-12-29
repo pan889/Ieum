@@ -3,7 +3,7 @@
 #
 #   ./install.sh                              물어보면서 깐다
 #   ./install.sh --url https://ieum.example.com --yes    안 물어보고 깐다
-#   ./install.sh --version 1.2.2              깔린 것을 그 판으로 올린다
+#   ./install.sh --version 1.2.3              깔린 것을 그 판으로 올린다
 #
 # **이미지는 빌드하지 않고 당긴다.** 설치한 사람과 우리가 같은 바이트를
 # 돌려야 "무엇이 돌고 있냐" 에 답할 수 있다.
@@ -15,7 +15,7 @@
 
 set -eu
 
-VERSION_DEFAULT="1.2.2"
+VERSION_DEFAULT="1.2.3"
 IMAGE_OWNER_DEFAULT="pan889"
 PORT_DEFAULT="8080"
 RAW_BASE="https://raw.githubusercontent.com/pan889/Ieum"
@@ -37,7 +37,7 @@ usage() {
                     기본이 127.0.0.1 이고, 바로 여는 주소면 0.0.0.0 이다.
                     프록시가 다른 기계나 컨테이너에 있으면 0.0.0.0 을 주고
                     그 포트는 방화벽으로 프록시에게만 연다
-  --version V       깔거나 올릴 판. 예) 1.2.2
+  --version V       깔거나 올릴 판. 예) 1.2.3
   --owner NAME      이미지를 받아올 GitHub 소유자 (포크용). 기본 pan889
   --dir PATH        설치할 자리. 기본은 지금 디렉터리
   --admin EMAIL     첫 관리자 메일. 기본 admin@example.com

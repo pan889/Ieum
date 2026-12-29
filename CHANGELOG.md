@@ -3,7 +3,7 @@
 판 번호는 `MAJOR.MINOR.PATCH` 입니다. 올리는 방법은
 [설치 안내](deploy/install/README.ko.md)의 "판 올리기" 에 있습니다.
 
-## 1.2.3 — 준비 중
+## 1.2.3 — 2026-12-29
 
 화면을 한 번에 한 가지 일이 보이도록 다시 정리했고, 코드 전체를 다시 점검해
 찾은 버그 69건을 고친 판입니다. 권한 밖의 내용이 목록·합계·이관으로 새던
@@ -19,6 +19,13 @@
 - **설치본(`install.sh`)은 새 `install.sh` 를 먼저 받아서** 올립니다. 1.2.2 의
   스크립트로 올리면 믿을 프록시 수(`IEUM_TRUSTED_PROXY_HOPS`)가 `.env` 에 없다며
   한 번 멈춥니다. 그때는 `./install.sh` 를 한 번 더 돌리면 됩니다.
+
+  ```sh
+  cd <설치한 자리>
+  curl -fsSLO https://raw.githubusercontent.com/pan889/Ieum/v1.2.3/deploy/install/install.sh
+  sh install.sh --version 1.2.3
+  ```
+
   - 새로 깔 때 주소가 `https://` 면 포트를 이 기계(`127.0.0.1`)에만 엽니다.
     프록시가 다른 기계나 컨테이너에 있으면 `--bind 0.0.0.0` 을 주고 방화벽으로
     프록시에게만 엽니다.
