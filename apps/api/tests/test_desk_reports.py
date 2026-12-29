@@ -52,7 +52,7 @@ WINDOW_TO = datetime(2026, 9, 30, 23, 59, tzinfo=UTC)
 NOW = datetime(2026, 9, 15, 12, 0, tzinfo=UTC)
 INSIDE = datetime(2026, 9, 10, 9, 0, tzinfo=UTC)
 
-ALWAYS_OPEN = {str(day): [["00:00", "23:59"]] for day in range(7)}
+ALWAYS_OPEN = {str(day): [["00:00", "24:00"]] for day in range(7)}
 
 
 @pytest.fixture

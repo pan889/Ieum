@@ -396,6 +396,39 @@ class TestChangingAChannel:
         assert view.channel.inbound["folder"] == "Support"
         assert view.has_password is True
 
+    @pytest.mark.parametrize(
+        "change",
+        [{"host": "evil.example"}, {"port": 143}, {"user": "other"}, {"use_ssl": False}],
+    )
+    async def test_a_new_place_to_log_in_needs_the_password_again(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        settings: Settings,
+        change: dict[str, object],
+    ) -> None:
+        """**저장된 비밀번호를 새 호스트로 보내지 않는다.** 비밀번호를 모르는
+        관리자가 호스트를 자기 서버로 바꾸면 다음 폴링이 그 값을 배달한다."""
+        manager, channel = await self._channel(session, permissions, settings)
+        service = EmailChannelService(session, permissions, settings)
+        inbound = {**GOOD_INBOUND, **change}
+        with pytest.raises(ValidationError) as exc:
+            await service.update(
+                actor_for(manager),
+                channel.id,  # type: ignore[attr-defined]
+                inbound=inbound,
+            )
+        assert exc.value.code == "desk.email_password_reenter"
+        assert channel.inbound == GOOD_INBOUND  # type: ignore[attr-defined]
+
+        view = await service.update(
+            actor_for(manager),
+            channel.id,  # type: ignore[attr-defined]
+            inbound=inbound,
+            password=PASSWORD,
+        )
+        assert view.channel.inbound == inbound
+
     async def test_re_enabling_clears_the_last_error(
         self, session: AsyncSession, permissions: PermissionService, settings: Settings
     ) -> None:

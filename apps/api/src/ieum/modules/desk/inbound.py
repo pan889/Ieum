@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ieum.core.context import Actor
@@ -44,12 +44,21 @@ SKIP_DUPLICATE = "duplicate"
 SKIP_BOUNCE = "bounce"
 SKIP_AUTO_REPLY = "auto_reply"
 SKIP_NO_BODY = "empty"
+#: 처리하다 죽었다. **다음에 한 번 더 해 본다** (`record_failure`).
+SKIP_FAILED = "failed"
+
+#: 같은 메일을 두 워커가 함께 처리하지 않게 거는 advisory lock 의 첫 키.
+#: 둘째 키가 message-id 다. 위키의 `_TREE_LOCK` 과 겹치지 않게 골랐다.
+_MAIL_LOCK = 0x4D41_494C  # "MAIL"
 
 #: 제목이 없는 메일의 요약. 비워 두면 목록에서 빈 줄이 된다.
 NO_SUBJECT = "(제목 없음)"
 
 #: 요약의 상한. 이슈의 `summary` 가 그만큼 받는다.
 SUMMARY_LIMIT = 200
+
+#: 보낸 사람 이름의 상한. `ticket_ext.guest_name` 이 그만큼 받는다.
+NAME_LIMIT = 200
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,10 +86,21 @@ async def handle_inbound(
     반영하지 않은 메일도 행을 남기는 이유: "왜 이 메일이 안 들어왔나" 의 답이
     그것뿐이다. 아무 것도 안 남기면 관리자는 메일 서버를 뒤진다.
     """
-    if await _already_seen(session, parsed.message_id):
-        # IMAP 은 같은 메일을 두 번 줄 수 있다(폴링 중 연결이 끊기면).
-        # 그때 티켓에 같은 코멘트가 둘 생긴다.
-        return InboundResult(issue_id=None, skipped_reason=SKIP_DUPLICATE)
+    # 메일은 처리가 끝나야 읽음이 된다. 그 사이 다른 워커가 같은 메일을 또
+    # 집을 수 있으므로 message-id 로 줄을 세운다 — 뒤에 온 쪽은 앞의 커밋을
+    # 보고 중복으로 넘긴다.
+    await session.execute(
+        select(func.pg_advisory_xact_lock(_MAIL_LOCK, func.hashtext(parsed.message_id)))
+    )
+    seen = await _record_of(session, parsed.message_id)
+    if seen is not None:
+        if seen.skipped_reason != SKIP_FAILED:
+            # IMAP 은 같은 메일을 두 번 줄 수 있다(폴링 중 연결이 끊기면).
+            # 그때 티켓에 같은 코멘트가 둘 생긴다.
+            return InboundResult(issue_id=None, skipped_reason=SKIP_DUPLICATE)
+        # 지난번에 실패한 기록이다. 이번 결과가 그 자리에 들어간다.
+        await session.delete(seen)
+        await session.flush()
 
     raw_key = await _store_raw(store, channel, parsed, raw)
 
@@ -124,6 +144,28 @@ async def handle_inbound(
     return InboundResult(issue_id=issue_id, created=True)
 
 
+async def record_failure(
+    session: AsyncSession,
+    *,
+    channel: EmailChannel,
+    parsed: ParsedEmail,
+    raw: bytes,
+    store: ObjectStore | None = None,
+) -> bool:
+    """처리하다 죽은 메일을 적는다. **그만 해 봐도 되면 `True`.**
+
+    처음이면 한 번 더 기회를 준다 — DB 가 잠깐 흔들린 것이면 다음 주기에
+    들어간다. 두 번째면 이 메일 자체의 문제다. 계속 붙들면 주기마다 되풀이
+    되어 뒤의 메일 자리를 차지하므로, 원문과 이유를 남기고 놓아준다.
+    """
+    if await _record_of(session, parsed.message_id) is not None:
+        return True
+    raw_key = await _store_raw(store, channel, parsed, raw)
+    _record(session, channel, parsed, issue_id=None, raw_key=raw_key, skipped=SKIP_FAILED)
+    await session.flush()
+    return False
+
+
 async def match_thread(
     session: AsyncSession, *, channel: EmailChannel, parsed: ParsedEmail
 ) -> UUID | None:
@@ -143,17 +185,19 @@ async def match_thread(
         candidate = await _by_subject(session, channel=channel, parsed=parsed)
     if candidate is None:
         return None
+    ref = await issues.get_issue(session, candidate)
+    if ref is None or ref.is_archived:
+        # 휴지통에 있는 티켓에 붙이면 아무도 못 본다. 새 티켓으로 받는다.
+        return None
     return candidate if await _sender_owns(session, candidate, parsed.from_email) else None
 
 
 # ── 내부 ────────────────────────────────────────────────────────
 
 
-async def _already_seen(session: AsyncSession, message_id: str) -> bool:
-    found = await session.execute(
-        select(EmailMessage.id).where(EmailMessage.message_id == message_id).limit(1)
-    )
-    return found.first() is not None
+async def _record_of(session: AsyncSession, message_id: str) -> EmailMessage | None:
+    found = await session.execute(select(EmailMessage).where(EmailMessage.message_id == message_id))
+    return found.scalar_one_or_none()
 
 
 async def _by_headers(session: AsyncSession, parsed: ParsedEmail) -> UUID | None:
@@ -248,6 +292,9 @@ async def _create_ticket(
         description=parsed.body.strip() or None,
         custom_fields={},
         anonymous=True,
+        # 메일에는 폼이 없다. 필수 필드를 요구하면 그 창구로 온 요청이 전부
+        # 사라진다 — 빈 칸은 상담원이 물어서 채운다.
+        require_fields=False,
     )
     session.add(
         TicketExt(
@@ -255,7 +302,7 @@ async def _create_ticket(
             request_type_id=request_type.id,
             reporter_customer_id=None,
             guest_email=parsed.from_email,
-            guest_name=parsed.from_name.strip(),
+            guest_name=parsed.from_name.strip()[:NAME_LIMIT],
             channel="email",
             organization_id=None,
         )
@@ -268,6 +315,7 @@ async def _create_ticket(
         issue_id=issue.id,
         request_type=request_type,
         reporter_id=None,
+        reporter_email=parsed.from_email,
     )
     publish(
         session,

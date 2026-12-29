@@ -30,6 +30,7 @@ from ieum.core.permissions import (
     Scope,
     set_permission_service,
 )
+from ieum.core.time import utcnow
 from ieum.modules.desk import inbound
 from ieum.modules.desk.email import parse_message
 from ieum.modules.desk.models import EmailChannel, EmailMessage, TicketExt
@@ -233,6 +234,59 @@ class TestANewMessage:
         assert ticket is not None
         assert ticket.organization_id is None
 
+    async def test_an_approver_cannot_approve_what_they_mailed_in(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        """메일 티켓에는 요청자 계정이 없다. 주소를 안 보면 승인자가 자기
+        주소로 메일을 보내 만든 요청을 스스로 승인한다."""
+        from ieum.modules.desk.models import Approval, RequestType
+
+        boss = User(email="Boss@ours.example", display_name="결재자", status="active")
+        deputy = User(email="deputy@ours.example", display_name="대리", status="active")
+        session.add_all([boss, deputy])
+        channel, _ = await _channel(session, permissions)
+        request_type = await session.get(RequestType, channel.default_request_type_id)
+        assert request_type is not None
+        request_type.approval = {
+            "mode": "one",
+            "user_ids": [str(boss.id), str(deputy.id)],
+            "group_ids": [],
+        }
+        await session.flush()
+
+        result = await _deliver(session, permissions, channel, mail(frm="boss@ours.example"))
+        approval = (
+            await session.execute(select(Approval).where(Approval.issue_id == result.issue_id))
+        ).scalar_one()
+        assert approval.approver_ids == [str(deputy.id)]
+
+    async def test_a_required_field_does_not_lose_the_request(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        """**메일에는 폼이 없다.** 필수 필드가 있는 창구로 온 메일이 전부
+        조용히 사라졌다 — 고객도 관리자도 모른 채."""
+        from ieum.modules.issues.models import FieldDefinition
+
+        channel, project = await _channel(session, permissions)
+        session.add(
+            FieldDefinition(
+                project_id=project.id, key="device", name="장비", kind="text", is_required=True
+            )
+        )
+        await session.flush()
+
+        result = await _deliver(session, permissions, channel, mail())
+        assert result.created is True
+
+    async def test_a_very_long_sender_name_is_cut(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        channel, _ = await _channel(session, permissions)
+        raw = mail().replace("홍길동".encode(), ("가" * 300).encode())
+        result = await _deliver(session, permissions, channel, raw)
+        ticket = await session.get(TicketExt, result.issue_id)
+        assert ticket is not None and ticket.guest_name == "가" * 200
+
     async def test_it_records_the_message(
         self, session: AsyncSession, permissions: PermissionService
     ) -> None:
@@ -394,6 +448,60 @@ class TestThreading:
         )
         assert result.issue_id != plain.id
         assert await _comments(session, plain.id) == []
+
+    async def test_a_ticket_in_the_trash_does_not_swallow_the_reply(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        """휴지통의 티켓에 붙이면 상담원 화면 어디에도 안 보인다."""
+        channel, issue_id, outbound_id = await self._thread(session, permissions)
+        issue = await session.get(Issue, issue_id)
+        assert issue is not None
+        issue.archived_at = utcnow()
+        await session.flush()
+
+        result = await _deliver(
+            session, permissions, channel, mail(headers=f"In-Reply-To: {outbound_id}")
+        )
+        assert result.created is True
+        assert result.issue_id != issue_id
+        assert await _comments(session, issue_id) == []
+
+
+class TestFailing:
+    async def test_the_second_failure_lets_go(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        """처음은 DB 가 흔들린 것일 수 있다. 두 번째면 이 메일의 문제이고,
+        붙들고 있으면 주기마다 되풀이된다."""
+        channel, _ = await _channel(session, permissions)
+        raw = mail(message_id="<broken@school.example>")
+        parsed = parse_message(raw)
+        assert not await inbound.record_failure(session, channel=channel, parsed=parsed, raw=raw)
+        assert await inbound.record_failure(session, channel=channel, parsed=parsed, raw=raw)
+
+        row = (
+            await session.execute(
+                select(EmailMessage).where(EmailMessage.message_id == parsed.message_id)
+            )
+        ).scalar_one()
+        assert row.skipped_reason == inbound.SKIP_FAILED
+
+    async def test_a_message_that_failed_once_can_still_come_in(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        """실패 기록이 중복 가드에 걸리면 다시 해 볼 기회가 없다."""
+        channel, _ = await _channel(session, permissions)
+        raw = mail(message_id="<flaky@school.example>")
+        await inbound.record_failure(session, channel=channel, parsed=parse_message(raw), raw=raw)
+
+        result = await _deliver(session, permissions, channel, raw)
+        assert result.created is True
+        row = (
+            await session.execute(
+                select(EmailMessage).where(EmailMessage.message_id == "<flaky@school.example>")
+            )
+        ).scalar_one()
+        assert row.skipped_reason is None and row.issue_id == result.issue_id
 
 
 class TestNotAppending:

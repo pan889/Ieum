@@ -1297,13 +1297,14 @@ class CustomerPortalService:
             )
         )
         await self._s.flush()
-        # 게스트도 승인을 탄다. 요청자가 계정이 아니므로 명단에서 뺄 사람이
-        # 없다(`reporter_id=None`) — 게스트가 자기 요청을 승인할 길은 없다.
+        # 게스트도 승인을 탄다. 계정이 없으므로 주소로 뺀다 — 승인자가
+        # 로그인하지 않고 자기 주소로 낸 요청을 스스로 승인하지 못하게.
         await approvals.request_for(
             self._s,
             issue_id=issue.id,
             request_type=form.request_type,
             reporter_id=None,
+            reporter_email=clean_email,
         )
         publish(
             self._s,
@@ -2240,6 +2241,10 @@ class EmailChannelService:
         빈 문자열을 "지우기" 로 읽지 않는다: 폼이 비밀번호 칸을 비워 두고
         보내는 것이 정상 동작이라(값을 되돌려주지 않으므로) 그것을 지우기로
         읽으면 이름만 고쳐도 메일 수신이 멈춘다.
+
+        **접속하는 곳이 바뀌면 다시 받는다.** 저장된 비밀번호를 새 호스트에
+        그대로 쓰면, 비밀번호를 모르는 관리자가 호스트를 자기 서버로 바꾸는
+        것만으로 다음 폴링이 그 값을 배달해 준다.
         """
         row = await self._s.get(EmailChannel, channel_id)
         if row is None or row.archived_at is not None:
@@ -2261,9 +2266,15 @@ class EmailChannelService:
             ).id
         if inbound is not None:
             # 비밀번호가 이미 저장돼 있으면 설정만 바꿔도 성립한다.
-            row.inbound = self._validated_inbound(
+            config = self._validated_inbound(
                 inbound, password=password or ("kept" if row.inbound_password_enc else None)
             )
+            if not password and self._login_of(config) != self._login_of(row.inbound):
+                raise ValidationError(
+                    "접속 정보를 바꾸려면 비밀번호를 다시 넣어야 한다.",
+                    code="desk.email_password_reenter",
+                )
+            row.inbound = config
         if password:
             row.inbound_password_enc = self._box.encrypt(password)
         if is_enabled is not None:
@@ -2335,6 +2346,17 @@ class EmailChannelService:
 
     async def _portals_get(self, portal_id: UUID) -> Portal | None:
         return await self._s.get(Portal, portal_id)
+
+    @staticmethod
+    def _login_of(config: dict[str, Any]) -> tuple[str, int, str, bool] | None:
+        """비밀번호가 **어디로, 누구 이름으로, 어떻게** 나가는가. 폴더는 아니다."""
+        from ieum.modules.desk.imap import ImapError, ImapSettings
+
+        try:
+            parsed = ImapSettings.parse(config, "")
+        except ImapError:
+            return None
+        return parsed.host.lower(), parsed.port, parsed.user, parsed.use_ssl
 
     @staticmethod
     def _validated_inbound(config: dict[str, Any], *, password: str | None) -> dict[str, Any]:

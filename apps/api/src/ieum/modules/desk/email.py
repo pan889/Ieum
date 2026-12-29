@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 from email import message_from_bytes
@@ -64,6 +65,10 @@ class ParsedEmail:
     to_emails: tuple[str, ...] = field(default=())
 
 
+#: message-id 와 주소의 상한. `email_message` 의 컬럼이 그만큼 받는다.
+ID_LIMIT = 998
+ADDRESS_LIMIT = 320
+
 #: 인용의 시작으로 읽는 줄들.
 #:
 #: 클라이언트마다 다르고, **한국어 클라이언트를 빼면 절반이 안 지워진다** —
@@ -111,18 +116,20 @@ def parse_message(raw: bytes) -> ParsedEmail:
     from_name, from_email = parseaddr(_header(message, "from"))
     if not from_email:
         raise EmailError("보낸 주소가 없다")
+    if len(from_email) > ADDRESS_LIMIT:
+        raise EmailError("보낸 주소가 너무 길다")
 
     full_body = _body_of(message)
     bounce, bounced = _bounce_of(message, from_email)
     return ParsedEmail(
-        message_id=message_id,
+        message_id=_fit_id(message_id),
         from_email=from_email.lower(),
         from_name=from_name,
         subject=_header(message, "subject"),
         body=strip_quoted(full_body),
         full_body=full_body,
-        in_reply_to=(_header(message, "in-reply-to").strip() or None),
-        references=_message_ids(_header(message, "references")),
+        in_reply_to=(_fit_id(_header(message, "in-reply-to").strip()) or None),
+        references=tuple(_fit_id(value) for value in _message_ids(_header(message, "references"))),
         attachments=_attachments_of(message),
         is_bounce=bounce,
         is_auto_reply=_is_auto_reply(message),
@@ -191,9 +198,30 @@ def _header(message: Message, name: str) -> str:
     if raw is None:
         return ""
     try:
-        return str(make_header(decode_header(str(raw))))
+        value = str(make_header(decode_header(str(raw))))
     except Exception:
-        return str(raw)
+        value = str(raw)
+    return _storable(value)
+
+
+def _storable(text: str) -> str:
+    """Postgres 가 받는 글자만 남긴다.
+
+    NUL 과 짝 없는 서로게이트는 인코딩된 헤더·본문에 실려 올 수 있고, 저장이
+    거절되면 그 메일은 몇 번을 다시 받아도 티켓이 되지 못한다.
+    """
+    return text.replace("\x00", "").encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _fit_id(value: str) -> str:
+    """컬럼보다 긴 message-id 를 줄인다. **같은 id 는 늘 같은 값이 된다.**
+
+    그냥 자르면 앞부분이 같은 두 메일이 하나로 보여 뒤의 것이 중복으로
+    버려진다.
+    """
+    if len(value) <= ID_LIMIT:
+        return value
+    return f"<{hashlib.sha256(value.encode()).hexdigest()}@long-id.invalid>"
 
 
 def _message_ids(raw: str) -> tuple[str, ...]:
@@ -228,13 +256,13 @@ def _text_of(part: Message) -> str:
     payload = part.get_payload(decode=True)
     if not isinstance(payload, bytes):
         content = part.get_payload()
-        return content if isinstance(content, str) else ""
+        return _storable(content) if isinstance(content, str) else ""
     charset = part.get_content_charset() or "utf-8"
     try:
-        return payload.decode(charset, errors="replace")
+        return _storable(payload.decode(charset, errors="replace"))
     # 없는 charset 이름을 적어 보내는 클라이언트가 있다. 버리지 않는다.
     except LookupError:
-        return payload.decode("utf-8", errors="replace")
+        return _storable(payload.decode("utf-8", errors="replace"))
 
 
 def _is_attachment(part: Message) -> bool:

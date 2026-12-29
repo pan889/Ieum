@@ -40,8 +40,8 @@ from ieum.modules.desk.clock import (
 )
 from ieum.modules.desk.email import EmailError, parse_message
 from ieum.modules.desk.events import SlaBreached, SlaEscalated
-from ieum.modules.desk.imap import ImapError, ImapSettings, fetch_unseen
-from ieum.modules.desk.inbound import handle_inbound
+from ieum.modules.desk.imap import ImapError, ImapSettings, fetch_unseen, mark_seen
+from ieum.modules.desk.inbound import handle_inbound, record_failure
 from ieum.modules.desk.models import EmailChannel
 from ieum.modules.desk.outbound import OutboundContext, collect_reply_mail
 from ieum.modules.desk.rules import RuleContext, handle_automation
@@ -144,7 +144,9 @@ async def drain_outbox() -> int:
                     await enqueue_webhooks(handler_ctx, envelope)
                     # SLA 클럭 (C4). 여기서 도는 이유는 요청 경로에서 재면 아무도
                     # 열어 보지 않은 티켓이 영원히 위반이 아니게 되기 때문이다.
-                    await handle_desk_event(ClockContext(session=session), envelope)
+                    await handle_desk_event(
+                        ClockContext(session=session, occurred_at=row.created_at), envelope
+                    )
                     # 자동화 규칙 (C9). **클럭 뒤에 둔다** — 규칙이 우선순위를
                     # 올려도 이미 걸린 클럭의 목표는 그대로다(약속은 접수 시점에
                     # 정해진다). 순서를 바꾸면 같은 티켓이 규칙의 실행 순간에
@@ -450,7 +452,7 @@ async def poll_email() -> int:
             if not password_enc:
                 raise ImapError("비밀번호가 설정되지 않았다")
             imap_settings = ImapSettings.parse(inbound_config, box.decrypt(password_enc))
-            raws = await fetch_unseen(imap_settings)
+            batch = await fetch_unseen(imap_settings)
         except Exception as exc:
             # `ImapError` 만 잡지 않는다. 복호화 실패·설정 오류도 같은 자리에
             # 적혀야 관리자가 무엇이 막았는지 한 곳에서 본다.
@@ -460,52 +462,82 @@ async def poll_email() -> int:
                 await _note_poll(session, channel_id, error=reason[:500])
             continue
 
-        for raw in raws:
-            # **한 통씩 커밋한다.** 한 통이 죽어도 앞의 것을 잃지 않는다 —
-            # 메일은 다시 가져올 수 없다(읽음으로 표시했다).
-            async with session_scope() as session:
-                channel = await session.get(EmailChannel, channel_id)
-                if channel is None:
-                    break
-                try:
-                    parsed = parse_message(raw)
-                except EmailError as exc:
-                    log.warning(
-                        "desk.email.unreadable",
-                        channel_id=str(channel_id),
-                        error=str(exc)[:200],
-                    )
-                    continue
-                try:
-                    await handle_inbound(
-                        session,
-                        get_permission_service(),
-                        channel=channel,
-                        parsed=parsed,
-                        raw=raw,
-                        store=store,
-                    )
-                # **읽을 수 없는 메일만 감싸면 모자란다.** 읽히기는 하는데
-                # 처리에서 죽는 메일(첨부가 상한을 넘거나, 본문이 열보다 길거나,
-                # 참조가 깨졌거나)이 있으면 예외가 이 반복문 밖으로 나가, 아직
-                # 안 본 나머지 메일이 통째로 사라진다 — IMAP 에서는 이미 읽음
-                # 으로 표시돼 다시 가져올 수 없다. 바로 위 주석이 "한 통이
-                # 죽어도 앞의 것을 잃지 않는다" 고 약속하는 그 일이다.
-                except Exception as exc:
-                    log.error(
-                        "desk.email.handle_failed",
-                        channel_id=str(channel_id),
-                        error=f"{type(exc).__name__}: {exc}"[:500],
-                    )
-                    continue
-                handled += 1
+        done: list[str] = []
+        for item in batch.items:
+            taken, finished = await _take_mail(channel_id, item.raw, store)
+            handled += taken
+            if finished:
+                done.append(item.uid)
+
+        # **커밋한 뒤에** 읽음으로 표시한다. 표시하다 끊겨도 잃는 것은 없다 —
+        # 같은 메일이 다시 오고, 중복 가드가 거른다.
+        problem = batch.error
+        if done:
+            try:
+                await mark_seen(imap_settings, batch, done)
+            except ImapError as exc:
+                problem = f"{type(exc).__name__}: {exc}"
+                log.error("desk.email.mark_failed", channel_id=str(channel_id), error=problem)
 
         async with session_scope() as session:
-            await _note_poll(session, channel_id, error=None)
+            await _note_poll(session, channel_id, error=problem[:500] if problem else None)
 
     if handled:
         log.info("desk.email.polled", messages=handled, channels=len(wanted))
     return handled
+
+
+async def _take_mail(channel_id: UUID, raw: bytes, store: ObjectStore) -> tuple[bool, bool]:
+    """메일 한 통을 처리한다. `(티켓에 반영했나, 읽음으로 표시해도 되나)`.
+
+    **한 통이 트랜잭션 하나다.** 실패도 이 안에서 끝난다: DB 오류를 낸 세션은
+    더 쓸 수 없으므로 통째로 버리고, 기록은 새 세션에 남긴다. 같은 세션으로
+    이어 가면 커밋이 다시 터져 뒤의 메일까지 멈춘다.
+    """
+    try:
+        parsed = parse_message(raw)
+    except EmailError as exc:
+        # 몇 번을 다시 받아도 못 읽는다.
+        log.warning("desk.email.unreadable", channel_id=str(channel_id), error=str(exc)[:200])
+        return False, True
+    except Exception as exc:
+        # 파서가 예상 못 한 모양이다. 새면 이 메일이 주기마다 폴링을 통째로
+        # 죽인다 — 안 읽음으로 남아 있으므로 매번 다시 온다.
+        log.error(
+            "desk.email.parse_failed",
+            channel_id=str(channel_id),
+            error=f"{type(exc).__name__}: {exc}"[:500],
+        )
+        return False, True
+    try:
+        async with session_scope() as session:
+            channel = await session.get(EmailChannel, channel_id)
+            if channel is None:
+                return False, False
+            await handle_inbound(
+                session,
+                get_permission_service(),
+                channel=channel,
+                parsed=parsed,
+                raw=raw,
+                store=store,
+            )
+        return True, True
+    # 읽히기는 하는데 처리에서 죽는 메일이 있다(첨부가 상한을 넘거나, 참조가
+    # 깨졌거나). 밖으로 새면 뒤의 메일이 이 주기에 못 들어온다.
+    except Exception as exc:
+        log.error(
+            "desk.email.handle_failed",
+            channel_id=str(channel_id),
+            error=f"{type(exc).__name__}: {exc}"[:500],
+        )
+    async with session_scope() as session:
+        channel = await session.get(EmailChannel, channel_id)
+        if channel is None:
+            return False, False
+        return False, await record_failure(
+            session, channel=channel, parsed=parsed, raw=raw, store=store
+        )
 
 
 async def _note_poll(session: AsyncSession, channel_id: Any, *, error: str | None) -> None:

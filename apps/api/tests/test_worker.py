@@ -13,16 +13,21 @@ from __future__ import annotations
 import secrets
 from collections.abc import AsyncIterator
 from typing import Any
+from uuid import UUID
 
+import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ieum.core.ids import new_id
 from ieum.core.outbox import OutboxEvent
 from ieum.core.time import utcnow
+from ieum.modules.desk.imap import ImapError, MailBatch, MailItem
+from ieum.modules.desk.models import EmailChannel, EmailMessage
 from ieum.modules.identity.models import User
+from ieum.modules.issues.models import Issue
 from ieum.modules.notify import delivery as webhook_delivery
 from ieum.modules.notify.models import Notification, Webhook, WebhookDelivery
 from ieum.modules.notify.repository import DeliveryRepository
@@ -53,7 +58,8 @@ async def worker_env(engine: object) -> AsyncIterator[async_sessionmaker[AsyncSe
     from ieum.wiring import install_permissions
 
     install_permissions(get_settings())
-    factory = async_sessionmaker(bind=engine, expire_on_commit=False)  # type: ignore[arg-type]
+    # 운영과 같은 옵션이다(`conftest.session` 참조).
+    factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[arg-type]
     saved_factory = session_module._session_factory
     saved_engine = session_module._engine
     session_module._session_factory = factory
@@ -441,6 +447,38 @@ class TestWebhookDelivery:
         await deliver_webhooks()
         assert picked == [0], "보내는 중인 것을 다른 워커가 또 집었다"
 
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            # 이름이 될 수 없는 주소. 이름을 푸는 자리가 `OSError` 가 아닌 것을 낸다.
+            "http://a..b/",
+            # 이진 응답을 주는 수신처. NUL 은 Postgres 가 받지 않는다.
+            "https://93.184.216.34/binary",
+        ],
+    )
+    async def test_one_bad_target_does_not_repeat_the_others(
+        self,
+        worker_env: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+        bad_url: str,
+    ) -> None:
+        """**결과를 못 적으면 보낸 것도 안 보낸 것이 된다.** 하나 때문에 배치의
+        기록이 통째로 날아가 멀쩡한 웹훅이 15분마다 다시 나갔다."""
+        await seed_event(worker_env, with_webhook=True, webhook_url="https://93.184.216.34/ok")
+        await seed_event(worker_env, with_webhook=True, webhook_url=bad_url)
+        await drain_outbox()
+
+        async def answer(_self: object, url: str, **_kw: object) -> httpx.Response:
+            return httpx.Response(200, content=b"\x00\x01" if "binary" in url else b"ok")
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", answer)
+        assert await deliver_webhooks() == 2
+
+        async with worker_env() as s:
+            rows = list((await s.execute(select(WebhookDelivery))).scalars().all())
+        assert [row.attempts for row in rows] == [1, 1]
+        assert "delivered" in {row.status for row in rows}
+
     async def test_undecryptable_secret_does_not_stop_the_batch(
         self, worker_env: async_sessionmaker[AsyncSession]
     ) -> None:
@@ -575,55 +613,189 @@ class TestARolledBackEventSendsNoMail:
 
 
 class TestOneBadMailDoesNotEatTheRest:
-    """**읽음으로 표시된 메일은 다시 못 가져온다.**
+    """**읽음 표시는 커밋한 뒤에 한다.** 그러면 무엇이 잘못되든 메일은 남는다.
 
-    한 통씩 커밋하는 자리에 "읽을 수 없는 메일" 만 감싸 두었다. 읽히기는
-    하는데 처리에서 죽는 메일이 있으면 예외가 반복문 밖으로 나가, 아직 안 본
-    나머지가 통째로 사라졌다 — 바로 위 주석이 "한 통이 죽어도 앞의 것을 잃지
-    않는다" 고 약속하는 그 자리다.
+    남는 대신 갚을 것이 둘이다: 같은 메일이 두 번 와도 티켓은 하나여야 하고,
+    늘 실패하는 한 통이 주기마다 되풀이되어 뒤의 메일을 막으면 안 된다.
     """
 
-    async def test_the_later_messages_still_get_handled(
-        self,
-        worker_env: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
+    @pytest_asyncio.fixture
+    async def mailbox(
+        self, worker_env: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    ) -> AsyncIterator[Mailbox]:
         from ieum.config import get_settings
         from ieum.core.crypto import SecretBox
-        from ieum.core.permissions import PermissionService
-        from ieum.modules.org.repository import OrgPermissionResolver
+        from ieum.core.permissions import get_permission_service
         from ieum.worker import tasks as worker_tasks
-        from test_desk_inbound import _channel, mail
+        from test_desk_inbound import _channel
 
-        permissions = PermissionService(
-            resolver=OrgPermissionResolver(), step_up_window_seconds=300
-        )
         box = SecretBox(get_settings().secret_key.get_secret_value(), purpose="desk.email")
         async with worker_env() as session:
-            channel, _ = await _channel(session, permissions)
+            # 다른 시험이 남긴 채널이 같은 메일함을 읽지 않게 한다.
+            await session.execute(update(EmailChannel).values(is_enabled=False))
+            channel, project = await _channel(session, get_permission_service())
             channel.inbound_password_enc = box.encrypt("imap-password")
             await session.commit()
 
-        poison = mail(subject="죽는 메일")
-        healthy = mail(subject="살아남는 메일")
-        handled: list[bytes] = []
+        made = Mailbox(worker_env, channel_id=channel.id, project_id=project.id)
+        monkeypatch.setattr(worker_tasks, "fetch_unseen", made.fetch)
+        monkeypatch.setattr(worker_tasks, "mark_seen", made.mark)
+        monkeypatch.setattr(worker_tasks, "ObjectStore", _NoStore)
+        yield made
+        await made.mend_db()
 
-        async def fetch(*_a: object, **_kw: object) -> list[bytes]:
-            return [poison, healthy]
+    async def test_a_database_error_stays_with_its_own_message(self, mailbox: Mailbox) -> None:
+        """**DB 오류를 낸 세션은 더 못 쓴다.** 그 세션을 커밋하려다 다시 터져
+        뒤의 메일이 이 주기에 하나도 안 들어왔다."""
+        from ieum.worker import tasks as worker_tasks
 
-        async def handle(*_a: object, **kwargs: object) -> object:
-            raw = kwargs["raw"]
-            if raw == poison:
-                raise RuntimeError("이 통은 처리할 수 없다")
-            handled.append(raw)  # type: ignore[arg-type]
-            return None
-
-        monkeypatch.setattr(worker_tasks, "fetch_unseen", fetch)
-        monkeypatch.setattr(worker_tasks, "handle_inbound", handle)
-
-        # 죽은 한 통은 안 세고, 뒤의 한 통은 그대로 처리된다.
+        await mailbox.break_db()
+        mailbox.put("깨지는 메일", "살아남는 메일")
         assert await worker_tasks.poll_email() == 1
-        assert handled == [healthy]
+        assert await mailbox.tickets() == ["살아남는 메일"]
+        # 실패한 것은 안 읽음으로 남아 한 번 더 기회를 얻는다.
+        assert mailbox.unseen() == ["깨지는 메일"]
+
+    async def test_a_message_that_always_fails_is_let_go(self, mailbox: Mailbox) -> None:
+        from ieum.worker import tasks as worker_tasks
+
+        await mailbox.break_db()
+        mailbox.put("깨지는 메일")
+        await worker_tasks.poll_email()
+        await worker_tasks.poll_email()
+        assert mailbox.unseen() == []
+        # 왜 안 들어왔는지는 남는다.
+        assert await mailbox.reasons() == ["failed"]
+
+    async def test_a_message_that_failed_once_comes_in_next_time(self, mailbox: Mailbox) -> None:
+        from ieum.worker import tasks as worker_tasks
+
+        await mailbox.break_db()
+        mailbox.put("깨지는 메일")
+        await worker_tasks.poll_email()
+        await mailbox.mend_db()
+        assert await worker_tasks.poll_email() == 1
+        assert await mailbox.tickets() == ["깨지는 메일"]
+        assert mailbox.unseen() == []
+
+    async def test_a_mark_that_never_lands_does_not_make_a_second_ticket(
+        self, mailbox: Mailbox
+    ) -> None:
+        """커밋과 읽음 표시 사이에 끊기면 같은 메일이 다시 온다."""
+        from ieum.worker import tasks as worker_tasks
+
+        mailbox.put("한 번만")
+        mailbox.can_mark = False
+        await worker_tasks.poll_email()
+        await worker_tasks.poll_email()
+        assert await mailbox.tickets() == ["한 번만"]
+        assert "ImapError" in (await mailbox.last_error() or "")
+
+        mailbox.can_mark = True
+        await worker_tasks.poll_email()
+        assert mailbox.unseen() == []
+        assert await mailbox.last_error() is None
+
+    async def test_a_half_fetched_batch_is_still_handled(self, mailbox: Mailbox) -> None:
+        """받다가 끊겼다. 받은 것은 티켓이 되고, 끊긴 사실은 화면에 남는다."""
+        from ieum.worker import tasks as worker_tasks
+
+        mailbox.put("받은 메일")
+        mailbox.fetch_error = "가져오다 끊겼다"
+        assert await worker_tasks.poll_email() == 1
+        assert await mailbox.tickets() == ["받은 메일"]
+        assert await mailbox.last_error() == "가져오다 끊겼다"
+
+
+_MEND_ISSUES = text("DROP TRIGGER IF EXISTS test_break ON issue")
+_BREAK_ISSUES = (
+    text(
+        "CREATE OR REPLACE FUNCTION test_break() RETURNS trigger AS "
+        "$$ BEGIN RAISE EXCEPTION 'broken'; END $$ LANGUAGE plpgsql"
+    ),
+    text(
+        "CREATE TRIGGER test_break BEFORE INSERT ON issue FOR EACH ROW "
+        "WHEN (NEW.summary LIKE '깨지는%') EXECUTE FUNCTION test_break()"
+    ),
+)
+
+
+class _NoStore:
+    def __init__(self, *_a: object) -> None: ...
+
+    async def put(self, *_a: object, **_kw: object) -> None: ...
+
+
+class Mailbox:
+    """안 읽은 메일을 **읽음으로 표시할 때까지** 계속 내주는 메일함."""
+
+    def __init__(
+        self, factory: async_sessionmaker[AsyncSession], *, channel_id: UUID, project_id: UUID
+    ) -> None:
+        self._factory = factory
+        self._channel_id = channel_id
+        self._project_id = project_id
+        self._mails: dict[str, tuple[str, bytes]] = {}
+        self._seen: set[str] = set()
+        self.can_mark = True
+        self.fetch_error: str | None = None
+
+    def put(self, *subjects: str) -> None:
+        from test_desk_inbound import mail
+
+        for subject in subjects:
+            self._mails[str(len(self._mails) + 1)] = (subject, mail(subject=subject))
+
+    def unseen(self) -> list[str]:
+        return [subject for uid, (subject, _) in self._mails.items() if uid not in self._seen]
+
+    async def fetch(self, *_a: object, **_kw: object) -> MailBatch:
+        items = [
+            MailItem(uid=uid, raw=raw)
+            for uid, (_, raw) in self._mails.items()
+            if uid not in self._seen
+        ]
+        return MailBatch(items=items, validity="1", error=self.fetch_error)
+
+    async def mark(self, _settings: object, _batch: object, uids: list[str]) -> None:
+        if not self.can_mark:
+            raise ImapError("읽음으로 표시할 수 없다")
+        self._seen.update(uids)
+
+    async def break_db(self) -> None:
+        """ "깨지는" 으로 시작하는 이슈를 **DB 가** 거절하게 한다. 파이썬 예외로는
+        세션이 안 망가져서 이 버그가 안 보인다."""
+        async with self._factory() as session:
+            for statement in _BREAK_ISSUES:
+                await session.execute(statement)
+            await session.commit()
+
+    async def mend_db(self) -> None:
+        async with self._factory() as session:
+            await session.execute(_MEND_ISSUES)
+            await session.commit()
+
+    async def tickets(self) -> list[str]:
+        async with self._factory() as session:
+            rows = await session.execute(
+                select(Issue.summary).where(Issue.project_id == self._project_id)
+            )
+            return list(rows.scalars())
+
+    async def reasons(self) -> list[str | None]:
+        async with self._factory() as session:
+            rows = await session.execute(
+                select(EmailMessage.skipped_reason).where(
+                    EmailMessage.channel_id == self._channel_id
+                )
+            )
+            return list(rows.scalars())
+
+    async def last_error(self) -> str | None:
+        async with self._factory() as session:
+            channel = await session.get(EmailChannel, self._channel_id)
+            assert channel is not None
+            return channel.last_error
 
 
 class TestOneStageDoesNotStarveTheRest:

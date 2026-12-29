@@ -26,6 +26,10 @@ FETCH_LIMIT = 50
 #: 연결·명령 타임아웃(초). 응답 없는 서버가 워커를 영원히 세우지 않게 한다.
 TIMEOUT = 20
 
+#: 한 주기에 다시 붙어 보는 횟수. 끊길 때마다 다시 붙으면 죽어 가는 서버
+#: 하나가 스윕을 붙잡는다.
+MAX_DROPS = 3
+
 
 class ImapError(Exception):
     """가져오지 못했다. 부르는 쪽이 채널에 이유를 적어 화면에 보여 준다."""
@@ -66,46 +70,133 @@ class ImapSettings:
         )
 
 
-async def fetch_unseen(settings: ImapSettings, *, limit: int = FETCH_LIMIT) -> list[bytes]:
-    """읽지 않은 메일의 원문들. 가져온 것은 **읽음으로 표시한다.**
+@dataclass(frozen=True, slots=True)
+class MailItem:
+    """메일 한 통의 원문과, 나중에 읽음으로 표시할 때 부를 이름."""
 
-    표시하지 않으면 다음 주기가 같은 메일을 다시 가져온다. `inbound.py` 의
-    중복 가드가 그때도 티켓을 하나로 유지하지만, 매 주기 메일함 전체를
-    내려받는 것은 그것과 별개의 낭비다.
+    uid: str
+    raw: bytes
 
-    **표시는 가져온 뒤에 한다.** 먼저 표시하고 내려받다가 끊기면 그 메일은
-    영원히 안 읽힌 것으로 남지 않고 — 읽음으로 남아 사라진다.
+
+@dataclass(frozen=True, slots=True)
+class MailBatch:
+    """한 번에 가져온 것.
+
+    `error` 가 있어도 `items` 는 온전하다 — 도중에 끊겼지만 그때까지 받은 것은
+    그대로 처리한다.
+    """
+
+    items: list[MailItem]
+    #: 메일함의 세대. 이 값이 바뀌면 같은 UID 가 다른 메일을 가리킨다.
+    validity: str = ""
+    error: str | None = None
+
+
+async def fetch_unseen(settings: ImapSettings, *, limit: int = FETCH_LIMIT) -> MailBatch:
+    """읽지 않은 메일의 원문들. **읽음으로 표시하지 않는다.**
+
+    표시는 티켓으로 만들어 커밋한 뒤에 `mark_seen` 이 한다. 여기서 표시하면
+    그 뒤로 무엇이 잘못되든(연결이 끊기거나, 처리가 터지거나, 워커가 죽거나)
+    그 메일은 읽음으로 남아 사라진다. 대신 같은 메일이 두 번 올 수 있고, 그건
+    `inbound.py` 가 Message-ID 로 거른다.
     """
     return await asyncio.to_thread(_fetch, settings, limit)
 
 
-def _fetch(settings: ImapSettings, limit: int) -> list[bytes]:
+async def mark_seen(settings: ImapSettings, batch: MailBatch, uids: list[str]) -> None:
+    """처리를 끝낸 메일을 읽음으로 표시한다. 못 하면 `ImapError`."""
+    await asyncio.to_thread(_mark, settings, batch.validity, uids)
+
+
+def _fetch(settings: ImapSettings, limit: int) -> MailBatch:
+    client, validity = _open(settings)
+    items: list[MailItem] = []
+    error: str | None = None
+    drops = 0
+    try:
+        status, data = client.uid("SEARCH", "UNSEEN")
+        if status != "OK":
+            raise ImapError("검색이 실패했다")
+        # 응답은 bytes 인데 명령은 str 을 받는다. 한 번에 옮긴다.
+        uids = [uid.decode(errors="replace") for uid in (data[0] or b"").split()][:limit]
+        for uid in uids:
+            try:
+                raw = _fetch_one(client, uid)
+            except (imaplib.IMAP4.abort, OSError) as exc:
+                # 연결이 끊겼다. 다시 붙어 **다음 통부터** 잇는다 — 이 통에서
+                # 늘 끊기는 것이면, 처음부터 다시 해서는 뒤의 메일이 영원히
+                # 안 들어온다. 이 통은 안 읽음으로 남아 다음 주기가 또 해 본다.
+                error = f"가져오다 끊겼다: {type(exc).__name__}"
+                log.warning("desk.imap.dropped", uid=uid, error=type(exc).__name__)
+                drops += 1
+                if drops > MAX_DROPS:
+                    break
+                _close(client)
+                try:
+                    client, again = _open(settings)
+                except ImapError as reopen:
+                    error = str(reopen)
+                    break
+                if again != validity:
+                    break
+                continue
+            if raw is not None:
+                items.append(MailItem(uid=uid, raw=raw))
+    except (imaplib.IMAP4.error, OSError) as exc:
+        raise ImapError(f"메일함을 읽을 수 없다: {type(exc).__name__}") from exc
+    finally:
+        _close(client)
+    return MailBatch(items=items, validity=validity, error=error)
+
+
+def _fetch_one(client: imaplib.IMAP4, uid: str) -> bytes | None:
+    """한 통의 원문. 서버가 안 주면 `None`, 연결이 끊겼으면 예외다."""
+    try:
+        # `RFC822` 나 `BODY[]` 로 받으면 **서버가 스스로** 읽음으로 표시한다.
+        status, payload = client.uid("FETCH", uid, "(BODY.PEEK[])")
+    except imaplib.IMAP4.abort:
+        raise
+    except imaplib.IMAP4.error as exc:
+        log.warning("desk.imap.fetch_failed", uid=uid, error=type(exc).__name__)
+        return None
+    raw = _raw_of(payload) if status == "OK" else None
+    if raw is None:
+        log.warning("desk.imap.fetch_failed", uid=uid)
+    return raw
+
+
+def _mark(settings: ImapSettings, validity: str, uids: list[str]) -> None:
+    client, now = _open(settings)
+    try:
+        if now != validity:
+            # 그 사이 메일함이 새로 만들어졌다. 같은 UID 가 **아직 안 읽은 다른
+            # 메일**일 수 있어 표시하지 않는다. 다시 받아도 중복은 걸러진다.
+            return
+        status, _ = client.uid("STORE", ",".join(uids), "+FLAGS", "(\\Seen)")
+    except (imaplib.IMAP4.error, OSError) as exc:
+        raise ImapError(f"읽음으로 표시할 수 없다: {type(exc).__name__}") from exc
+    finally:
+        _close(client)
+    if status != "OK":
+        raise ImapError("읽음으로 표시할 수 없다")
+
+
+def _open(settings: ImapSettings) -> tuple[imaplib.IMAP4, str]:
+    """붙어서 폴더까지 연다. `(연결, UIDVALIDITY)`."""
     client = _connect(settings)
     try:
         status, _ = client.select(settings.folder)
         if status != "OK":
             raise ImapError(f"폴더를 열 수 없다: {settings.folder}")
-        status, data = client.search(None, "UNSEEN")
-        if status != "OK":
-            raise ImapError("검색이 실패했다")
-        # 응답은 bytes 인데 `fetch`·`store` 는 str 을 받는다. 한 번에 옮긴다.
-        ids = [uid.decode(errors="replace") for uid in (data[0] or b"").split()][:limit]
-        found: list[bytes] = []
-        for uid in ids:
-            status, payload = client.fetch(uid, "(RFC822)")
-            if status != "OK" or not payload:
-                log.warning("desk.imap.fetch_failed", uid=uid)
-                continue
-            raw = _raw_of(payload)
-            if raw is None:
-                continue
-            found.append(raw)
-            # **가져온 것만** 표시한다. 먼저 표시하고 내려받다가 끊기면 그
-            # 메일은 읽음으로 남아 사라진다.
-            client.store(uid, "+FLAGS", "\\Seen")
-        return found
-    finally:
+        _, data = client.response("UIDVALIDITY")
+    except (imaplib.IMAP4.error, OSError) as exc:
         _close(client)
+        raise ImapError(f"폴더를 열 수 없다: {type(exc).__name__}") from exc
+    except ImapError:
+        _close(client)
+        raise
+    value = data[0] if data else None
+    return client, value.decode(errors="replace") if isinstance(value, bytes) else ""
 
 
 def _connect(settings: ImapSettings) -> imaplib.IMAP4:

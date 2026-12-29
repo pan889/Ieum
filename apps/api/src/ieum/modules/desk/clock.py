@@ -16,12 +16,13 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, any_, cast, column, exists, func, not_, select
+from sqlalchemy import ColumnElement, any_, cast, column, exists, func, not_, select, tuple_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ieum.core.events import EventEnvelope
 from ieum.core.logging import get_logger
+from ieum.core.outbox import OutboxEvent
 from ieum.core.time import utcnow
 from ieum.modules.desk import sla
 from ieum.modules.desk.calendar import BusinessCalendar, CalendarError, add_working_seconds
@@ -37,6 +38,9 @@ class ClockContext:
     """워커가 이벤트마다 넘기는 것. `notify` 의 핸들러와 같은 모양이다."""
 
     session: AsyncSession
+    #: 이벤트가 **일어난** 시각. 워커가 집은 시각이 아니다 — 워커가 다섯 시간
+    #: 멈춰 있었다고 10분 만에 답한 티켓이 위반이 되면 안 된다.
+    occurred_at: datetime | None = None
 
 
 async def handle_desk_event(ctx: ClockContext, envelope: EventEnvelope) -> int:
@@ -54,12 +58,15 @@ async def handle_desk_event(ctx: ClockContext, envelope: EventEnvelope) -> int:
             actor_id=envelope.uuid("actor_id"),
             is_internal=bool(envelope.payload.get("is_internal")),
             automated=bool(envelope.payload.get("automated")),
+            at=ctx.occurred_at,
         )
     if envelope.event_type == "issue.transitioned":
         return await on_transition(
             ctx.session,
             envelope.aggregate_id,
             to_state_category=str(envelope.payload.get("to_state_category") or ""),
+            to_state_id=envelope.uuid("to_state_id"),
+            at=ctx.occurred_at,
         )
     return 0
 
@@ -141,6 +148,7 @@ async def on_comment(
     actor_id: UUID | None,
     is_internal: bool,
     automated: bool = False,
+    at: datetime | None = None,
 ) -> int:
     """**상담원의** 공개 회신이 나가면 **첫 응답** 시계가 끝난다.
 
@@ -160,7 +168,7 @@ async def on_comment(
     origin = await reply_origin(session, ticket, actor_id=actor_id, automated=automated)
     if origin != "agent":
         return 0
-    return await _complete(session, issue_id, metric="first_response")
+    return await _complete(session, issue_id, metric="first_response", at=at)
 
 
 #: 공개 회신을 누가 썼는가. `reply_origin` 이 돌려준다.
@@ -203,21 +211,44 @@ async def reply_origin(
     return "agent"
 
 
-async def on_transition(session: AsyncSession, issue_id: UUID, *, to_state_category: str) -> int:
-    """상태가 바뀌었다. 해결 시계를 끝내거나, 멈추거나, 다시 돌린다."""
+async def on_transition(
+    session: AsyncSession,
+    issue_id: UUID,
+    *,
+    to_state_category: str,
+    to_state_id: UUID | None = None,
+    at: datetime | None = None,
+) -> int:
+    """상태가 바뀌었다. 해결 시계를 끝내거나, 멈추거나, 다시 돌린다.
+
+    `to_state_id` 와 `at` 은 **그때의** 상태와 시각이다. 워커가 밀리면 멈췄다가
+    다시 돈 것을 한꺼번에 보는데, 지금 상태만 읽으면 그 멈춤이 없던 일이 된다.
+    없으면(예전 이벤트) 지금 것을 쓴다.
+    """
+    moment = sla.utc(at) if at is not None else utcnow()
     ticket = await session.get(TicketExt, issue_id)
     if ticket is None:
         return 0
     moved = 0
     if to_state_category == "done":
-        moved += await _complete(session, issue_id, metric="resolution")
+        moved += await _complete(session, issue_id, metric="resolution", at=moment)
     state_id = await _state_id_of(session, issue_id)
+    if (
+        to_state_id is not None
+        and to_state_id != state_id
+        and await _moves_again(session, issue_id, after=moment)
+    ):
+        # 이미 다른 상태로 갔고, 그 이동은 아직 차례를 기다린다. 이 이벤트는
+        # 그때의 상태로 읽는다. 뒤의 이동을 **먼저** 처리했다면(이 이벤트가
+        # 실패해 늦게 다시 왔다) 지금 상태를 쓴다 — 아니면 클럭이 멈춘 채
+        # 아무도 다시 돌리지 않는다.
+        state_id = to_state_id
     for clock, policy in await _clocks_of(session, issue_id):
         if clock.completed_at is not None:
             continue
         should_pause = state_id is not None and state_id in set(policy.pause_state_ids)
         if should_pause and clock.paused_at is None:
-            clock.paused_at = utcnow()
+            clock.paused_at = moment
             moved += 1
         elif not should_pause and clock.paused_at is not None:
             # **다시 돌 때 목표를 그만큼 미룬다.**
@@ -239,7 +270,7 @@ async def on_transition(session: AsyncSession, issue_id: UUID, *, to_state_categ
             # 수 없다.
             calendar = await _calendar_of(session, policy)
             if calendar is not None:
-                waited = sla.working_seconds(calendar, sla.utc(clock.paused_at), utcnow())
+                waited = sla.working_seconds(calendar, sla.utc(clock.paused_at), moment)
                 clock.paused_seconds += waited
                 clock.target_at = add_working_seconds(calendar, sla.utc(clock.target_at), waited)
             clock.paused_at = None
@@ -256,7 +287,8 @@ async def sweep_breaches(session: AsyncSession, *, limit: int = 200) -> list[Sla
     보내지 않으려고 남긴다.
 
     멈춰 있는 클럭은 건드리지 않는다 — 고객 답변을 기다리는 티켓이 저절로
-    위반되면 그건 아무도 잘못하지 않은 위반이다.
+    위반되면 그건 아무도 잘못하지 않은 위반이다. **휴지통의 티켓도 뺀다** —
+    지운 요청이 늦었다고 부를 사람은 없다.
     """
     now = utcnow()
     rows = list(
@@ -268,6 +300,7 @@ async def sweep_breaches(session: AsyncSession, *, limit: int = 200) -> list[Sla
                     SlaClock.breached_at.is_(None),
                     SlaClock.paused_at.is_(None),
                     SlaClock.target_at <= now,
+                    _is_live(),
                 )
                 .order_by(SlaClock.target_at)
                 .limit(limit)
@@ -317,52 +350,39 @@ async def sweep_escalations(session: AsyncSession, *, limit: int = 200) -> list[
     가면 그 알림은 다음부터 무시된다.
     """
     now = utcnow()
+    wanted = await _due_clocks(session, now=now, limit=limit)
+    if not wanted:
+        return []
     rows = (
         await session.execute(
             select(SlaClock, SlaPolicy)
             .join(SlaPolicy, SlaPolicy.id == SlaClock.policy_id)
             .where(
+                tuple_(SlaClock.issue_id, SlaClock.policy_id).in_(wanted),
                 SlaClock.completed_at.is_(None),
                 SlaClock.paused_at.is_(None),
-                # 규칙이 없는 정책은 아예 안 집는다. 티켓이 쌓이면 이 조건이
-                # 없는 스윕은 클럭 전체를 읽고 달력을 파싱한다.
-                SlaPolicy.escalations != cast("[]", JSONB),
-                # **할 일이 남은 클럭만 집는다.** 규칙을 다 돌린 클럭도 안
-                # 끝났으면(위반한 채 열려 있는 티켓) 예전에는 계속 집혔다.
-                # `target_at` 순이라 그런 클럭이 늘 맨 앞이고, 그것이 상한만큼
-                # 쌓이면 스윕은 매번 할 일 없는 묶음만 읽고 끝났다 — 새 티켓의
-                # 에스컬레이션은 영원히 안 돌았다.
-                _has_pending_rule(),
-                # 목표가 0 인 클럭(목표 컬럼이 생기기 전에 걸린 것)은
-                # `consumed_percent` 가 늘 0 이라 어떤 규칙도 안 걸린다. 같은
-                # 이유로 묶음의 자리를 차지하지 않게 뺀다.
-                SlaClock.goal_seconds > 0,
             )
             .order_by(SlaClock.target_at)
-            .limit(limit)
             # 위반 스윕과 같은 이유. **클럭만 잠근다** — 정책은 여러 클럭이
-            # 함께 보는 행이라 같이 잠그면 스윕끼리 서로를 막는다.
+            # 함께 보는 행이라 같이 잠그면 스윕끼리 서로를 막는다. 고르는 동안
+            # 다른 워커가 이미 돌렸을 수 있으므로 잠근 뒤의 값으로 다시 본다.
             .with_for_update(of=SlaClock, skip_locked=True)
+            .execution_options(populate_existing=True)
         )
     ).all()
 
     done: list[Escalation] = []
+    calendars: dict[UUID, BusinessCalendar | None] = {}
     for clock, policy in rows:
-        calendar = await _calendar_of(session, policy)
-        if calendar is None:
-            continue
-        left = sla.remaining(
-            calendar,
-            target_at=sla.utc(clock.target_at),
+        if policy.id not in calendars:
+            calendars[policy.id] = await _calendar_of(session, policy)
+        percent, due = _due_rules(
+            calendars[policy.id],
+            policy,
+            target_at=clock.target_at,
+            goal_seconds=clock.goal_seconds,
+            escalated=clock.escalated,
             now=now,
-            paused_at=None,
-            completed_at=None,
-        )
-        percent = sla.consumed_percent(
-            goal_seconds=clock.goal_seconds, remaining_seconds=left.seconds
-        )
-        due = sla.due_escalations(
-            list(policy.escalations), percent=percent, already=list(clock.escalated)
         )
         if not due:
             continue
@@ -386,6 +406,85 @@ async def sweep_escalations(session: AsyncSession, *, limit: int = 200) -> list[
 # ── 내부 ────────────────────────────────────────────────────────
 
 
+async def _due_clocks(
+    session: AsyncSession, *, now: datetime, limit: int
+) -> list[tuple[UUID, UUID]]:
+    """**지금** 돌릴 규칙이 있는 클럭을 `limit` 개까지. `(issue_id, policy_id)`.
+
+    상한을 여기서 센다. 질의에 걸면 "규칙은 남았지만 아직 때가 아닌" 클럭도
+    자리를 차지한다 — 500% 규칙이 남은 오래된 위반이 상한만큼 쌓이면 새
+    티켓의 50% 규칙이 영원히 안 돈다. 몇 % 인지는 달력을 봐야 알아서 SQL 로는
+    못 거르므로, 필요한 컬럼만 잠그지 않고 읽어 하나씩 재 본다.
+    """
+    rows = (
+        await session.execute(
+            select(
+                SlaClock.issue_id,
+                SlaClock.policy_id,
+                SlaClock.target_at,
+                SlaClock.goal_seconds,
+                SlaClock.escalated,
+            )
+            .join(SlaPolicy, SlaPolicy.id == SlaClock.policy_id)
+            .where(
+                SlaClock.completed_at.is_(None),
+                SlaClock.paused_at.is_(None),
+                # 규칙이 없는 정책은 아예 안 집는다. 티켓이 쌓이면 이 조건이
+                # 없는 스윕은 클럭 전체를 읽고 달력을 파싱한다.
+                SlaPolicy.escalations != cast("[]", JSONB),
+                # 규칙을 다 돌린 채 열려 있는 티켓(위반한 뒤의 대부분)도 뺀다.
+                _has_pending_rule(),
+                # 목표가 0 인 클럭(목표 컬럼이 생기기 전에 걸린 것)은
+                # `consumed_percent` 가 늘 0 이라 어떤 규칙도 안 걸린다.
+                SlaClock.goal_seconds > 0,
+                _is_live(),
+            )
+            .order_by(SlaClock.target_at)
+        )
+    ).all()
+    found: list[tuple[UUID, UUID]] = []
+    policies: dict[UUID, tuple[SlaPolicy, BusinessCalendar | None]] = {}
+    for issue_id, policy_id, target_at, goal_seconds, escalated in rows:
+        if len(found) >= limit:
+            break
+        if policy_id not in policies:
+            policy = await session.get_one(SlaPolicy, policy_id)
+            policies[policy_id] = (policy, await _calendar_of(session, policy))
+        policy, calendar = policies[policy_id]
+        _, due = _due_rules(
+            calendar,
+            policy,
+            target_at=target_at,
+            goal_seconds=goal_seconds,
+            escalated=escalated,
+            now=now,
+        )
+        if due:
+            found.append((issue_id, policy_id))
+    return found
+
+
+def _due_rules(
+    calendar: BusinessCalendar | None,
+    policy: SlaPolicy,
+    *,
+    target_at: datetime,
+    goal_seconds: int,
+    escalated: list[str],
+    now: datetime,
+) -> tuple[int, list[sla.EscalationRule]]:
+    """이 클럭이 목표의 몇 % 를 썼고, 그래서 지금 돌릴 규칙은 무엇인가."""
+    if calendar is None:
+        return 0, []
+    left = sla.remaining(
+        calendar, target_at=sla.utc(target_at), now=now, paused_at=None, completed_at=None
+    )
+    percent = sla.consumed_percent(goal_seconds=goal_seconds, remaining_seconds=left.seconds)
+    return percent, sla.due_escalations(
+        list(policy.escalations), percent=percent, already=list(escalated)
+    )
+
+
 def _has_pending_rule() -> ColumnElement[bool]:
     """정책의 규칙 중 이 클럭이 **아직 안 돌린 것**이 있는가 (SQL).
 
@@ -398,8 +497,16 @@ def _has_pending_rule() -> ColumnElement[bool]:
     return exists(select(1).select_from(rule).where(not_(key == any_(SlaClock.escalated))))
 
 
-async def _complete(session: AsyncSession, issue_id: UUID, *, metric: str) -> int:
-    """이 지표의 안 끝난 클럭을 지금으로 끝낸다.
+def _is_live() -> ColumnElement[bool]:
+    """휴지통에 가지 않은 티켓의 클럭인가 (SQL)."""
+    issue = issues.issue_model()
+    return exists().where(issue.id == SlaClock.issue_id, issue.archived_at.is_(None))
+
+
+async def _complete(
+    session: AsyncSession, issue_id: UUID, *, metric: str, at: datetime | None = None
+) -> int:
+    """이 지표의 안 끝난 클럭을 `at`(없으면 지금)으로 끝낸다.
 
     **이미 끝난 것은 다시 안 건드린다.** 두 번째 회신으로 첫 응답 시각이
     갱신되면 그 지표는 "마지막 응답" 이 된다.
@@ -408,7 +515,7 @@ async def _complete(session: AsyncSession, issue_id: UUID, *, metric: str) -> in
     for clock, policy in await _clocks_of(session, issue_id):
         if policy.metric != metric or clock.completed_at is not None:
             continue
-        clock.completed_at = utcnow()
+        clock.completed_at = sla.utc(at) if at is not None else utcnow()
         done += 1
     await session.flush()
     return done
@@ -453,6 +560,17 @@ async def _created_at_of(session: AsyncSession, issue_id: UUID) -> datetime:
     if issue is None:
         return utcnow()
     return issue.created_at
+
+
+async def _moves_again(session: AsyncSession, issue_id: UUID, *, after: datetime) -> bool:
+    """이 티켓에 아직 처리 안 한 **더 늦은** 이동이 있는가."""
+    later = select(OutboxEvent.id).where(
+        OutboxEvent.aggregate_id == issue_id,
+        OutboxEvent.event_type == "issue.transitioned",
+        OutboxEvent.published_at.is_(None),
+        OutboxEvent.created_at > after,
+    )
+    return (await session.execute(later.limit(1))).first() is not None
 
 
 async def _state_id_of(session: AsyncSession, issue_id: UUID) -> UUID | None:
