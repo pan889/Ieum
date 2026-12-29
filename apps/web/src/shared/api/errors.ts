@@ -40,6 +40,16 @@ export function hasCode(error: unknown, code: string): boolean {
 }
 
 /**
+ * 거절이 아니라 **서버에 닿지 못한** 오류인가. 다시 시도하면 풀릴 수 있다.
+ *
+ * 연결이 끊기면 `fetch` 는 `TypeError` 를 던진다.
+ */
+export function isTemporary(error: unknown): boolean {
+  if (isApiError(error)) return error.status >= 500 || error.status === 429
+  return error instanceof TypeError
+}
+
+/**
  * 어느 커스텀 필드에서 난 오류인지. 서버가 `details.field` 로 알려준다.
  *
  * 필드가 아홉 개인 화면에서 "값이 올바르지 않습니다" 만 뜨면 어디를 고쳐야

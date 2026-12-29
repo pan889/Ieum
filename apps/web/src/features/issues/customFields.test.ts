@@ -10,7 +10,6 @@ import {
   isKnownKind,
   maxLengthOf,
   optionsOf,
-  parseNumber,
   parseText,
   rangeOf,
   toggleOption,
@@ -29,29 +28,14 @@ function definition(kind: string, config: Record<string, unknown> = {}): FieldDe
   }
 }
 
-describe('parseNumber', () => {
-  it('0 을 비움으로 접지 않는다', () => {
-    expect(parseNumber('0')).toBe(0)
-  })
-
-  it('빈 칸은 비움이다', () => {
-    expect(parseNumber('')).toBeNull()
-    expect(parseNumber('   ')).toBeNull()
-  })
-
-  it('숫자가 아니면 비움이다', () => {
-    expect(parseNumber('abc')).toBeNull()
-  })
-
-  it('소수와 음수를 받는다', () => {
-    expect(parseNumber('-2.5')).toBe(-2.5)
-  })
-})
-
 describe('parseText', () => {
-  it('앞뒤 공백을 떼고, 공백만 남으면 비움이다', () => {
-    expect(parseText('  hi  ')).toBe('hi')
+  it('공백만 남으면 비움이다', () => {
     expect(parseText('   ')).toBeNull()
+  })
+
+  it('치는 중의 띄어쓰기를 떼지 않는다', () => {
+    // 글자마다 불린다. 여기서 떼면 낱말 사이에 공백을 넣을 수 없다.
+    expect(parseText('hello ')).toBe('hello ')
   })
 })
 

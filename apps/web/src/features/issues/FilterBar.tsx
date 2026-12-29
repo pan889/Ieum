@@ -1,7 +1,9 @@
 import { useQueryClient } from '@tanstack/react-query'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ProjectPicker } from '@/features/projects/ProjectPicker'
+import { isComposingKey } from '@/shared/keys/keys'
 import { Alert, Button, Chip, Field } from '@/shared/ui/primitives'
 
 import { IqlEditor } from './IqlEditor'
@@ -12,6 +14,9 @@ import { projectByKey, useIssueTypes, useProjectByKey } from './hooks'
 const CATEGORIES = ['todo', 'in_progress', 'done'] as const
 const PRIORITIES = [1, 2, 3, 4, 5] as const
 const ASSIGNEES = ['any', 'me', 'unassigned'] as const
+
+/** 손을 멈춘 뒤 목록을 거르기까지. */
+const TEXT_DELAY_MS = 300
 
 export interface FilterBarProps {
   filters: IssueFilters
@@ -38,9 +43,41 @@ export function FilterBar({
   const project = useProjectByKey(filters.projectKey).data ?? null
   const types = useIssueTypes(project?.id ?? null)
 
-  const patch = (next: Partial<IssueFilters>) => {
-    onFiltersChange({ ...filters, ...next })
+  /**
+   * 텍스트 칸에 **치는 중인 글자**. 안 치고 있으면 null 이고 URL 의 값을 보인다.
+   *
+   * 필터의 주인은 URL 이지만 이 칸만은 글자마다 URL 을 거치면 안 된다. 주소는
+   * 한 박자 늦게 바뀌고 앞뒤 공백을 떼므로, 되돌아온 값이 조합 중인 한글을
+   * 끊고(`버그` → `ㅂ버벅…`) 띄어쓰기를 지운다. 손을 멈추면 그때 싣는다.
+   */
+  const [typed, setTyped] = useState<string | null>(null)
+  const [composing, setComposing] = useState(false)
+  //: 마지막으로 URL 에 실은 글자. 되돌아온 것이 내 것인지 가르는 데 쓴다.
+  const [sent, setSent] = useState(filters.text)
+  const [seen, setSeen] = useState(filters.text)
+  if (seen !== filters.text) {
+    setSeen(filters.text)
+    // 뒤로 가기·지우기처럼 **밖에서** 바뀌었으면 치던 것을 버린다.
+    if (filters.text !== sent) setTyped(null)
   }
+  // 칩을 누르면 아직 안 실린 글자도 함께 간다. 안 그러면 그 글자가 한 박자
+  // 뒤에 따로 실리면서 방금 누른 칩을 되돌린다.
+  const current = { ...filters, text: typed ?? filters.text }
+  const waiting = typed !== null && typed.trim() !== filters.text
+
+  const commit = (next: IssueFilters) => {
+    setSent(next.text.trim())
+    onFiltersChange(next)
+  }
+  const patch = (next: Partial<IssueFilters>) => { commit({ ...current, ...next }) }
+
+  useEffect(() => {
+    if (!waiting || composing || iqlDraft !== null) return
+    const timer = setTimeout(() => { commit(current) }, TEXT_DELAY_MS)
+    return () => { clearTimeout(timer) }
+    // `commit`·`current` 는 매 렌더 새 값이다. 넣으면 타이머가 그때마다 다시 선다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [typed, waiting, composing, iqlDraft])
 
   if (iqlDraft !== null) {
     const canReturn = matchesChips(iqlDraft, filters)
@@ -114,8 +151,13 @@ export function FilterBar({
             label={t('issues:filter.text')}
             labelHidden
             placeholder={t('issues:filter.textPlaceholder')}
-            value={filters.text}
-            onChange={(e) => { patch({ text: e.target.value }); }}
+            value={typed ?? filters.text}
+            onChange={(e) => { setTyped(e.target.value) }}
+            onCompositionStart={() => { setComposing(true) }}
+            onCompositionEnd={() => { setComposing(false) }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !isComposingKey(e.nativeEvent) && waiting) commit(current)
+            }}
             className="w-full"
           />
         </div>
@@ -123,15 +165,24 @@ export function FilterBar({
         <Button
           variant="secondary"
           size="sm"
-          onClick={() => { onIqlDraftChange(toIql(filters)); }}
+          onClick={() => {
+            // 안 실린 글자를 먼저 싣는다. 질의에만 있고 칩에 없으면 손으로 고친
+            // 질의로 읽혀 칩으로 돌아갈 수 없다.
+            if (waiting) commit(current)
+            setTyped(null)
+            onIqlDraftChange(toIql(current))
+          }}
         >
           {t('issues:filter.toIql')}
         </Button>
         <Button
           variant="ghost"
           size="sm"
-          disabled={isEmptyFilters(filters)}
-          onClick={() => { onFiltersChange(EMPTY_FILTERS); }}
+          disabled={isEmptyFilters(current)}
+          onClick={() => {
+            setTyped(null)
+            commit(EMPTY_FILTERS)
+          }}
         >
           {t('issues:filter.clear')}
         </Button>

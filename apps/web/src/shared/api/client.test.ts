@@ -120,6 +120,32 @@ describe('ApiClient', () => {
     expect(tokenStore.access).toBeNull()
   })
 
+  it.each([503, 429])('리프레시가 %i 이면 세션을 버리지 않는다', async (status) => {
+    // 배포 중이거나 잠깐 막힌 것이다. 토큰을 버리면 서버가 돌아와도 다시
+    // 로그인해야 한다.
+    let healthy = false
+    mockFetch((url, init) => {
+      if (url.endsWith('/auth/refresh')) {
+        return healthy
+          ? json(200, { access_token: 'access-2', refresh_token: 'refresh-2' })
+          : new Response('busy', { status })
+      }
+      const headers = init.headers as Record<string, string>
+      return headers['Authorization'] === 'Bearer access-2'
+        ? json(200, { ok: true })
+        : json(401, errorBody('auth.unauthenticated'))
+    })
+    const onSessionLost = vi.fn()
+    const client = new ApiClient({ onSessionLost })
+
+    await expect(client.get('/api/v1/issues')).rejects.toMatchObject({ status })
+    expect(onSessionLost).not.toHaveBeenCalled()
+    expect(tokenStore.refresh).toBe('refresh-1')
+
+    healthy = true
+    await expect(client.get('/api/v1/issues')).resolves.toEqual({ ok: true })
+  })
+
   it('로그인·리프레시(anonymous)는 401 이어도 리프레시를 시도하지 않는다', async () => {
     const spy = mockFetch(() => json(401, errorBody('auth.unauthenticated')))
 

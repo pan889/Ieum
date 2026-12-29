@@ -26,6 +26,7 @@ import type {
   WorkflowStateOption,
 } from '@ieum/api-client'
 
+import { priorityOption } from '@/features/issues/format'
 import { PersonPicker } from '@/features/settings/PersonPicker'
 import { ProjectPicker } from '@/features/projects/ProjectPicker'
 import { SettingsNav } from '@/features/settings/SettingsNav'
@@ -150,8 +151,15 @@ const EMPTY_POLICY = {
   escalations: [] as SlaEscalation[],
 }
 
+/** "올린다" 의 처음 값. **1 이 최고다** — 5 로 두면 아무것도 안 올리는 규칙이 된다. */
+const HIGHEST = 1
+
 /** 새 규칙의 기본값. 대상을 고를 필요가 없는 조치로 시작한다. */
-const NEW_RULE: SlaEscalation = { at_percent: 100, action: 'raise_priority', priority: 5 }
+export const NEW_RULE: SlaEscalation = {
+  at_percent: 100,
+  action: 'raise_priority',
+  priority: HIGHEST,
+}
 
 /**
  * 저장할 수 있는 규칙들인가.
@@ -437,7 +445,7 @@ function Escalations({
                   replace(index, {
                     at_percent: rule.at_percent,
                     action,
-                    priority: rule.priority ?? 5,
+                    priority: rule.priority ?? HIGHEST,
                   })
                   return
                 }
@@ -459,14 +467,14 @@ function Escalations({
             {rule.action === 'raise_priority' ? (
               <Select
                 label={t('desk:sla.toPriority')}
-                value={String(rule.priority ?? 5)}
+                value={String(rule.priority ?? HIGHEST)}
                 onChange={(event) => {
                   replace(index, { ...rule, priority: Number(event.target.value) })
                 }}
               >
                 {[1, 2, 3, 4, 5].map((value) => (
                   <option key={value} value={value}>
-                    {value}
+                    {priorityOption(value)}
                   </option>
                 ))}
               </Select>

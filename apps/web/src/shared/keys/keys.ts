@@ -77,6 +77,18 @@ export function isTypingTarget(target: EventTarget | null): boolean {
 }
 
 /**
+ * 글자를 조합하는 중에 누른 키인가(한글·일본어 IME).
+ *
+ * 이때의 Enter 는 "조합을 끝내라" 지 "골라라" 가 아니다. Safari 는
+ * `compositionend` 를 먼저 내서 `isComposing` 이 이미 꺼져 있고, 그 키는
+ * `keyCode` 229 로만 알아볼 수 있다.
+ */
+export function isComposingKey(event: KeyboardEvent): boolean {
+  // eslint-disable-next-line @typescript-eslint/no-deprecated
+  return event.isComposing || event.keyCode === 229
+}
+
+/**
  * 이 이벤트를 처리할 것을 찾는다. 없으면 `null`.
  *
  * **나중에 올라온 스코프가 먼저다.** 팔레트가 열려 있으면 그 안의 `Enter` 가
@@ -89,7 +101,7 @@ export function resolve(
 ): ((event: KeyboardEvent) => void) | null {
   // 조합 중인 글자(한글·일본어 IME)는 건드리지 않는다. `ㅇ` 를 치는 중에
   // `keydown` 이 `Process` 로 오고, 그것을 단축키로 읽으면 조합이 깨진다.
-  if (event.isComposing) return null
+  if (isComposingKey(event)) return null
 
   // **누르고 있는 것(`event.repeat`)은 막지 않는다.** 목록에서 `j` 를 눌러
   // 두고 내려가는 것이 이 계층의 요점 중 하나다. 대신 반복이 해로운 동작은

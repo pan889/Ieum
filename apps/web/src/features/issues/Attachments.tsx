@@ -71,15 +71,20 @@ export function Attachments({
    * 제스처 밖이라 팝업 차단기가 조용히 막는다 — 사용자는 눌렀는데 아무 일도
    * 안 일어난 것처럼 보인다.
    */
+  const [blocked, setBlocked] = useState<{ name: string; url: string } | null>(null)
   const download = useMutation({
-    mutationFn: async (id: string) => {
-      const opened = window.open('', '_blank', 'noopener,noreferrer')
+    mutationFn: async (file: { id: string; filename: string }) => {
+      setBlocked(null)
+      // **`noopener` 를 넘기지 않는다.** 넘기면 탭은 열리는데 돌려받는 것은
+      // 언제나 `null` 이라, 그 탭을 파일로 보낼 수가 없다. 대신 손으로 끊는다.
+      const opened = window.open('', '_blank')
+      if (opened) opened.opener = null
       try {
-        const result = await attachmentsApi.downloadUrl(id)
+        const result = await attachmentsApi.downloadUrl(file.id)
         if (opened) opened.location.href = result.url
-        // 차단됐으면 같은 탭에서 연다. presigned 응답은 Content-Disposition
-        // 이 붙어 있어 대부분 내려받기로 처리된다.
-        else window.location.href = result.url
+        // 차단됐으면 누를 링크를 준다. 이 탭을 보내면 이미지는 그 자리에서
+        // 열려 앱이 사라지고, 쓰던 글도 함께 사라진다.
+        else setBlocked({ name: file.filename, url: result.url })
       } catch (error) {
         opened?.close()
         throw error
@@ -134,6 +139,19 @@ export function Attachments({
       {upload.isError ? <Alert>{describeError(upload.error)}</Alert> : null}
       {remove.isError ? <Alert>{describeError(remove.error)}</Alert> : null}
       {download.isError ? <Alert>{describeError(download.error)}</Alert> : null}
+      {blocked ? (
+        <Alert tone="info">
+          {t('issues:attachments.blocked')}{' '}
+          <a
+            className="text-accent underline"
+            href={blocked.url}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {blocked.name}
+          </a>
+        </Alert>
+      ) : null}
 
       {progress ? (
         <div className="flex flex-col gap-1">
@@ -168,7 +186,7 @@ export function Attachments({
               <button
                 type="button"
                 className="text-left text-accent hover:underline"
-                onClick={() => { download.mutate(file.id); }}
+                onClick={() => { download.mutate(file); }}
               >
                 {file.filename}
               </button>

@@ -64,3 +64,36 @@ describe('onSessionLost', () => {
     expect(queryClient.getQueryData(['issues', 'list'])).toEqual(['앞사람의 이슈'])
   })
 })
+
+describe('onSessionLost / 고객 포털', () => {
+  afterEach(() => { window.history.replaceState({}, '', '/') })
+
+  it('공개된 창구와 폼은 남기고 고객의 것만 버린다', async () => {
+    // 전부 버리면 포털이 처음부터 다시 서면서 고객이 적던 답이 사라진다.
+    window.history.replaceState({}, '', '/portal/help/new/r1')
+    useAuthStore.setState({ stage: 'authenticated' })
+    const kept = [
+      ['portal', 'help'],
+      ['portal', 'help', 'request-types'],
+      ['portal', 'help', 'form', 'r1'],
+    ]
+    const dropped = [
+      ['auth', 'me'],
+      ['portal', 'mine'],
+      ['portal', 'help', 'requests'],
+      ['portal', 'help', 'ticket', 'i1'],
+      ['portal', 'help', 'replies', 'i1'],
+      ['issues', 'list'],
+    ]
+    for (const key of [...kept, ...dropped]) queryClient.setQueryData(key, 'x')
+
+    await expect(apiClient.post('/api/v1/portal/help/requests')).rejects.toMatchObject({
+      status: 401,
+    })
+
+    for (const key of kept) expect(queryClient.getQueryData(key), key.join('/')).toBe('x')
+    for (const key of dropped) {
+      expect(queryClient.getQueryData(key), key.join('/')).toBeUndefined()
+    }
+  })
+})

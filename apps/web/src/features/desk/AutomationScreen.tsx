@@ -29,6 +29,7 @@ import type {
   Project,
 } from '@ieum/api-client'
 
+import { priorityOption } from '@/features/issues/format'
 import { PersonPicker } from '@/features/settings/PersonPicker'
 import { ProjectPicker } from '@/features/projects/ProjectPicker'
 import { SettingsNav } from '@/features/settings/SettingsNav'
@@ -106,7 +107,8 @@ type Form = typeof EMPTY
 
 /** 새 조건·조치의 기본값. 대상을 고를 필요가 없는 것으로 시작한다. */
 const NEW_CONDITION: AutomationCondition = { field: 'priority', op: 'eq', value: 3 }
-const NEW_ACTION: AutomationAction = { kind: 'set_priority', priority: 5 }
+// 우선순위는 올리기만 하고 **1 이 최고다.** 5 로 두면 아무 일도 안 하는 규칙이 된다.
+export const NEW_ACTION: AutomationAction = { kind: 'set_priority', priority: 1 }
 
 /**
  * 저장할 수 있는 규칙인가.
@@ -362,7 +364,9 @@ function describeAction(
   t: TFunction<['desk', 'common']>,
 ): string {
   if (action.kind === 'set_priority') {
-    return t('desk:automation.action.setPriorityTo', { priority: action.priority })
+    return t('desk:automation.action.setPriorityTo', {
+      priority: priorityOption(action.priority ?? 1),
+    })
   }
   if (action.kind === 'assign') {
     return t('desk:automation.action.assignTo', {
@@ -402,7 +406,10 @@ function Conditions({
   const optionsFor = (field: AutomationField): { value: string; label: string }[] | null => {
     switch (FIELD_KINDS[field]) {
       case 'int':
-        return PRIORITIES.map((value) => ({ value: String(value), label: String(value) }))
+        return PRIORITIES.map((value) => ({
+          value: String(value),
+          label: priorityOption(value),
+        }))
       case 'bool':
         return [
           { value: 'true', label: t('common:yes') },
@@ -615,7 +622,7 @@ function Actions({
                 // 종류를 바꾸면 **다른 종류의 값을 버린다.** 남겨 두면 서버가
                 // 모르는 항목으로 거절한다.
                 const kind = event.target.value as AutomationAction['kind']
-                replace(index, kind === 'set_priority' ? { kind, priority: 5 } : { kind })
+                replace(index, kind === 'set_priority' ? NEW_ACTION : { kind })
               }}
             >
               <option value="set_priority">{t('desk:automation.action.set_priority')}</option>
@@ -629,14 +636,14 @@ function Actions({
             {row.kind === 'set_priority' ? (
               <Select
                 label={t('desk:automation.toPriority')}
-                value={String(row.priority ?? 5)}
+                value={String(row.priority ?? 1)}
                 onChange={(event) => {
                   replace(index, { ...row, priority: Number(event.target.value) })
                 }}
               >
                 {[1, 2, 3, 4, 5].map((value) => (
                   <option key={value} value={value}>
-                    {value}
+                    {priorityOption(value)}
                   </option>
                 ))}
               </Select>

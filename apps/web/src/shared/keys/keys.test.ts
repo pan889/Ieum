@@ -9,7 +9,7 @@
 
 import { describe, expect, it, vi } from 'vitest'
 
-import { comboOf, isTypingTarget, resolve, type Scope } from './keys'
+import { comboOf, isComposingKey, isTypingTarget, resolve, type Scope } from './keys'
 
 function press(key: string, init: Partial<KeyboardEventInit> = {}): KeyboardEvent {
   return new KeyboardEvent('keydown', { key, ...init })
@@ -199,5 +199,14 @@ describe('resolve', () => {
     const hit = vi.fn()
     const scopes: Scope[] = [{ bindings: { j: hit } }]
     expect(resolve(scopes, at(press('j', { repeat: true }), body))).toBe(hit)
+  })
+})
+
+describe('isComposingKey', () => {
+  it('조합 중에 누른 키를 알아본다', () => {
+    expect(isComposingKey(press('Enter'))).toBe(false)
+    expect(isComposingKey(press('Enter', { isComposing: true }))).toBe(true)
+    // Safari 는 조합이 끝났다고 먼저 말한 뒤 이 번호로 키를 보낸다.
+    expect(isComposingKey(press('Enter', { keyCode: 229 }))).toBe(true)
   })
 })

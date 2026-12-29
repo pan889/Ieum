@@ -8,7 +8,7 @@
  */
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Issue } from '@ieum/api-client'
@@ -148,6 +148,13 @@ function show() {
     </QueryClientProvider>,
   )
   return {
+    /** 다른 칸을 고치거나 절전에서 깨어나 이슈가 새로 받아진 셈 친다. */
+    async receive(over: Partial<Issue>) {
+      await act(async () => {
+        client.setQueryData(['issues', 'detail', A.key], { ...A, ...over })
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+    },
     goTo(key: string) {
       route.issueKey = key
       view.rerender(
@@ -236,5 +243,85 @@ describe('IssueDetailScreen / `e` 단축키', () => {
       fireEvent.keyDown(document.body, { key: 'e' })
     })
     expect(summaryBox().value).toBe(A.summary)
+  })
+})
+
+describe('IssueDetailScreen / 편집하는 사이에 이슈가 새로 받아질 때', () => {
+  const save = () => { fireEvent.click(screen.getByRole('button', { name: 'issues:detail.save' })) }
+
+  it('남이 고친 설명을 덮지 않게 편집을 연 때의 version 으로 보낸다', async () => {
+    api.issuesApi.change.mockResolvedValue(A)
+    const view = show()
+    fireEvent.click(screen.getByRole('button', { name: 'issues:detail.edit' }))
+    fireEvent.change(summaryBox(), { target: { value: '내 요약' } })
+    await view.receive({ description: '동료가 방금 쓴 글', version: 2 })
+    save()
+    await waitFor(() => { expect(api.issuesApi.change).toHaveBeenCalled() })
+    // 서버는 2 를 기다린다. 1 을 보내야 409 로 막힌다.
+    expect(api.issuesApi.change.mock.lastCall?.[2]).toBe(1)
+  })
+
+  it('설명과 상관없는 변경으로는 막히지 않는다', async () => {
+    api.issuesApi.change.mockResolvedValue(A)
+    const view = show()
+    fireEvent.click(screen.getByRole('button', { name: 'issues:detail.edit' }))
+    await view.receive({ priority: 1, version: 2 })
+    save()
+    await waitFor(() => { expect(api.issuesApi.change).toHaveBeenCalled() })
+    expect(api.issuesApi.change.mock.lastCall?.[2]).toBe(2)
+  })
+
+  it('커스텀 필드도 같다', async () => {
+    api.issuesApi.update.mockResolvedValue(A)
+    const view = show()
+    fireEvent.change(screen.getByLabelText('Severity'), { target: { value: '내 값' } })
+    await view.receive({ custom_fields: { severity: '동료의 값' }, version: 2 })
+    fireEvent.click(screen.getByRole('button', { name: 'issues:detail.saveFields' }))
+    await waitFor(() => { expect(api.issuesApi.update).toHaveBeenCalled() })
+    expect(api.issuesApi.update.mock.lastCall?.[2]).toBe(1)
+  })
+})
+
+describe('IssueDetailScreen / 게스트가 낸 티켓', () => {
+  it('보고자와 작성자가 없으면 불러오는 중으로 두지 않는다', async () => {
+    api.issuesApi.comments.mockResolvedValue([
+      {
+        id: 'c1',
+        issue_id: A.id,
+        author_id: null,
+        body: '게스트의 답',
+        is_internal: false,
+        created_at: '2026-01-01T00:00:00Z',
+        edited_at: null,
+      },
+    ])
+    const view = show()
+    await view.receive({ reporter_id: null })
+    expect(await screen.findByText('게스트의 답')).toBeInTheDocument()
+    expect(screen.queryByText('…')).toBeNull()
+  })
+})
+
+describe('IssueDetailScreen / 날짜', () => {
+  it('시작일에 이어 기한을 고쳐도 자기 저장에 막히지 않는다', async () => {
+    let server = A
+    api.issuesApi.getByKey.mockImplementation(() => Promise.resolve(server))
+    api.issuesApi.change.mockImplementation(
+      (_id: string, changes: Partial<Issue>, version: number) => {
+        if (version !== server.version) return Promise.reject(new Error('409'))
+        server = { ...server, ...changes, version: server.version + 1 }
+        return Promise.resolve(server)
+      },
+    )
+    show()
+    const pick = (name: string, value: string) => {
+      fireEvent.change(screen.getByLabelText(name), { target: { value } })
+    }
+    pick('issues:detail.start', '2026-01-02')
+    pick('issues:detail.due', '2026-01-09')
+
+    await waitFor(() => {
+      expect(server).toMatchObject({ start_date: '2026-01-02', due_date: '2026-01-09' })
+    })
   })
 })

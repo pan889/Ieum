@@ -52,9 +52,15 @@ export function defaultWindow(now: Date): { from: string; to: string } {
  * **끝나는 날은 그 하루를 포함한다.** 자정으로 보내면 마지막 날에 들어온
  * 티켓이 통째로 빠지는데, 화면에는 그 날짜가 그대로 적혀 있다 — "9월 30일
  * 까지" 를 물어본 사람에게 "9월 29일까지" 를 조용히 답하는 셈이다.
+ *
+ * **로컬 달력의 하루다**(`defaultWindow` 와 같다). UTC 의 하루로 자르면
+ * 서울에서는 아침 9시부터 다음 날 아침 9시까지를 센다.
  */
 export function windowBounds(from: string, to: string): { starts_at: string; ends_at: string } {
-  return { starts_at: `${from}T00:00:00Z`, ends_at: `${to}T23:59:59Z` }
+  return {
+    starts_at: new Date(`${from}T00:00:00`).toISOString(),
+    ends_at: new Date(`${to}T23:59:59`).toISOString(),
+  }
 }
 
 /**

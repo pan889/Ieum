@@ -26,7 +26,8 @@ export interface Issue {
   state_id: string
   state_name: string
   state_category: string
-  reporter_id: string
+  /** 게스트가 낸 티켓이면 `null` 이다. */
+  reporter_id: string | null
   assignee_id: string | null
   priority: number
   parent_id: string | null
@@ -106,7 +107,8 @@ export interface AvailableTransition {
 export interface IssueComment {
   id: string
   issue_id: string
-  author_id: string
+  /** 게스트와 자동화가 쓴 글이면 `null` 이다. */
+  author_id: string | null
   body: string
   is_internal: boolean
   edited_at: string | null

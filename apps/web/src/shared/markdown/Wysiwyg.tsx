@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { EditorContent, useEditor } from '@tiptap/react'
 import { Extension, Node } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
@@ -10,6 +10,7 @@ import { useTranslation } from 'react-i18next'
 
 import { attachmentsApi } from '@/shared/api'
 import { useUserSearch } from '@/features/issues/hooks'
+import { isComposingKey } from '@/shared/keys/keys'
 
 import { isText, toDoc, toMarkdown, type ElementNode } from './doc'
 import { copiedFromEditor, pastedMarkdown } from './html'
@@ -321,6 +322,8 @@ export function Wysiwyg({ value, onChange, label, attachTo }: WysiwygProps) {
     if (open === null) return
     const dom = editor.view.dom
     const onKeyDown = (event: KeyboardEvent) => {
+      // 조합을 끝내는 Enter 를 가로채면 마지막 글자가 빠진 채로 골라진다.
+      if (isComposingKey(event)) return
       const stop = () => {
         event.preventDefault()
         event.stopImmediatePropagation()
@@ -399,12 +402,23 @@ function Listbox({
   highlighted: number
   onPick: (index: number) => void
 }) {
+  const list = useRef<HTMLUListElement>(null)
+  // 자리는 편집기 상자를 재야 나온다. 그려진 뒤, 화면에 보이기 전에 놓는다.
+  useLayoutEffect(() => {
+    const element = list.current
+    const box = element?.parentElement
+    if (!element || !box) return
+    const { left, top } = caretPosition(rect, box.getBoundingClientRect(), element.offsetWidth)
+    element.style.left = `${String(left)}px`
+    element.style.top = `${String(top)}px`
+  }, [rect])
+
   return (
     <ul
+      ref={list}
       role="listbox"
       aria-label={label}
       className="absolute z-10 w-64 overflow-hidden rounded-md border border-border bg-surface shadow-lg"
-      style={caretPosition(rect)}
     >
       {entries.map((entry, index) => (
         <li key={entry.key}>
@@ -431,10 +445,16 @@ function Listbox({
 /**
  * 목록을 캐럿 아래에 놓는다.
  *
- * `clientRect` 는 화면 좌표라 스크롤한 문서에서는 그대로 쓸 수 없다. 편집기
- * 상자를 기준으로 옮긴다.
+ * `clientRect` 는 화면 좌표이고 목록은 편집기 상자(`relative`) 안에 놓인다.
+ * 상자의 자리를 빼지 않으면 그만큼 오른쪽 아래로 밀려 화면 밖에 뜬다. 오른쪽
+ * 끝에서는 상자 안에 들도록 당긴다.
  */
-function caretPosition(rect: DOMRect | null): { left: number; top: number } {
+export function caretPosition(
+  rect: DOMRect | null,
+  box: DOMRect,
+  width: number,
+): { left: number; top: number } {
   if (!rect) return { left: 8, top: 8 }
-  return { left: rect.left + window.scrollX, top: rect.bottom + window.scrollY + 4 }
+  const left = Math.max(0, Math.min(rect.left - box.left, box.width - width))
+  return { left, top: rect.bottom - box.top + 4 }
 }

@@ -44,6 +44,7 @@
   "editor.preview": "Preview",
   "editor.previewEmpty": "Nothing to preview yet.",
   "editor.markdownHint": "Markdown. Type / at the start of a line to insert blocks and macros, @ to mention.",
+  "date.unfinished": "Finish the date. Nothing has been saved yet.",
   "state.loading": "Loading…",
   "state.empty": "Nothing here yet",
   "state.error": "Something went wrong",

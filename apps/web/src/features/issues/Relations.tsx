@@ -9,6 +9,7 @@ import { describeError } from '@/shared/api/errors'
 import { Alert, Badge, Button, Card, Field, Select } from '@/shared/ui/primitives'
 
 import { categoryTone } from './format'
+import { invalidateIssueViews } from './invalidate'
 
 const LINK_KINDS = ['blocks', 'relates', 'duplicates', 'precedes', 'copied'] as const
 
@@ -25,7 +26,8 @@ export function Relations({ issueId, issueKey }: { issueId: string; issueKey: st
   })
 
   const refresh = () => {
-    void queryClient.invalidateQueries({ queryKey: ['issues', 'relations', issueId] })
+    // 관계는 양쪽 이슈에 보이고 간트의 화살표이기도 하다.
+    void invalidateIssueViews(queryClient)
   }
 
   const add = useMutation({

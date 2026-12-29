@@ -6,12 +6,13 @@
  * 관리자 입력값이라 문구로 고정할 수 없다.
  */
 
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
+import { useState } from 'react'
 import { describe, expect, it } from 'vitest'
 
 import type { PortalFormField } from '@ieum/api-client'
 
-import { PortalField } from './PortalField'
+import { PortalField, type AnswerValue } from './PortalField'
 
 const field = {
   key: 'urgent',
@@ -43,5 +44,27 @@ describe('PortalField / bool', () => {
     expect(box).not.toBeRequired()
     // `*` 도 붙이지 않는다 — 켜라는 뜻으로 읽힌다.
     expect(box).toHaveAccessibleName('This is urgent')
+  })
+})
+
+describe('PortalField / number', () => {
+  it('소수점 아래 0 을 지나서도 칠 수 있다', () => {
+    let latest: AnswerValue = null
+    function Typing() {
+      const [value, setValue] = useState<AnswerValue>(null)
+      return (
+        <PortalField
+          field={{ ...field, kind: 'number', label: 'Amount', help: null }}
+          value={value}
+          onChange={(next) => { setValue(next); latest = next }}
+        />
+      )
+    }
+    render(<Typing />)
+    const box = screen.getByLabelText<HTMLInputElement>('Amount')
+    fireEvent.change(box, { target: { value: '1.0' } })
+    expect(box.value).toBe('1.0')
+    fireEvent.change(box, { target: { value: `${box.value}5` } })
+    expect(latest).toBe(1.05)
   })
 })

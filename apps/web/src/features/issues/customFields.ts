@@ -53,22 +53,14 @@ export function maxLengthOf(definition: FieldDefinition): number {
 }
 
 /**
- * 숫자 입력 파싱. 빈 칸은 '비움'이다.
+ * 문자열 입력 파싱. 공백만 남으면 '비움'이다.
  *
- * `0` 을 null 로 접으면 안 된다 — 0 은 값이다. 그래서 빈 문자열만 null 로
- * 본다. `<input type="number">` 는 파싱 불가한 입력도 빈 문자열로 준다.
+ * **앞뒤 공백을 여기서 떼지 않는다.** 글자마다 불리고 그 결과가 다시 칸에
+ * 그려지므로, 떼면 낱말 사이의 띄어쓰기를 칠 수가 없다. 저장할 때 서버가 뗀다
+ * (`fields.py`).
  */
-export function parseNumber(raw: string): number | null {
-  const trimmed = raw.trim()
-  if (trimmed === '') return null
-  const parsed = Number(trimmed)
-  return Number.isFinite(parsed) ? parsed : null
-}
-
-/** 문자열 입력 파싱. 공백만 남으면 '비움'이다. */
 export function parseText(raw: string): string | null {
-  const trimmed = raw.trim()
-  return trimmed === '' ? null : trimmed
+  return raw.trim() === '' ? null : raw
 }
 
 /**
@@ -113,7 +105,7 @@ export function changedFields(
   return patch
 }
 
-function sameValue(left: unknown, right: unknown): boolean {
+export function sameValue(left: unknown, right: unknown): boolean {
   // 저장 전 '비움'은 null, 저장된 적 없는 키는 undefined 다. 같은 뜻이다.
   if (left === null || left === undefined) return right === null || right === undefined
   if (Array.isArray(left) && Array.isArray(right)) {

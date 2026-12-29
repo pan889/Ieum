@@ -96,6 +96,7 @@ export function UsersScreen() {
       {status.isError ? <Alert>{describeError(status.error)}</Alert> : null}
       {requireMfa.isError ? <Alert>{describeError(requireMfa.error)}</Alert> : null}
       {revoke.isError ? <Alert>{describeError(revoke.error)}</Alert> : null}
+      {reinvite.isError ? <Alert>{describeError(reinvite.error)}</Alert> : null}
 
       {inviting ? (
         <Card>

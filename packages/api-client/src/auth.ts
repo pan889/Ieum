@@ -94,7 +94,7 @@ export function createUsersApi(client: ApiClient) {
      * 본인 설정. 언어는 서버가 기억한다 — 브라우저에만 두면 다른 기기에서
      * 다시 영어로 열리고, 알림 메일도 옛 언어로 나간다.
      */
-    updateMe: (body: { locale: string }) => client.patch<CurrentUser>(`${USERS}/me`, body),
+    updateMe: (body: { locale?: string; timezone?: string }) => client.patch<CurrentUser>(`${USERS}/me`, body),
 
     /**
      * 초대를 받아들이고 비밀번호를 정한다.

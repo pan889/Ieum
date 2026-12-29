@@ -187,6 +187,12 @@ export class ApiClient {
       body: { refresh_token: refreshToken },
       anonymous: true,
     })
+    // **서버가 잠깐 못 받은 것은 세션을 잃은 것이 아니다.** 배포로 503 이 도는
+    // 몇 초에 토큰을 버리면 그때 화면을 만지던 사람이 전부 로그아웃된다.
+    // 토큰을 둔 채로 오류만 올리면 다음 요청이 다시 시도한다.
+    if (response.status >= 500 || response.status === 429) {
+      throw await ApiError.fromResponse(response)
+    }
     if (!response.ok) return false
 
     const tokens = (await response.json()) as {

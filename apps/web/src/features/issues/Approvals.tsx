@@ -26,6 +26,7 @@ import { describeError } from '@/shared/api/errors'
 import { Alert, Badge, Button, Card } from '@/shared/ui/primitives'
 
 import { formatDateTime } from './format'
+import { invalidateIssueViews } from './invalidate'
 
 function tone(status: Approval['status']): 'todo' | 'done' | 'danger' | 'neutral' {
   if (status === 'pending') return 'todo'
@@ -47,7 +48,7 @@ export function Approvals({ issueId }: { issueId: string }) {
     await queryClient.invalidateQueries({ queryKey: ['approvals'] })
     // 승인이 끝나면 **전이 목록이 달라진다.** 이슈 쪽을 함께 새로 받지
     // 않으면 문이 열렸는데 화면은 여전히 막힌 것처럼 보인다.
-    await queryClient.invalidateQueries({ queryKey: ['issues'] })
+    await invalidateIssueViews(queryClient)
   }
 
   const cancel = useMutation({
