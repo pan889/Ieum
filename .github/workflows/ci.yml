@@ -174,7 +174,9 @@ jobs:
 
   e2e:
     name: 브라우저 E2E (playwright)
-    runs-on: ubuntu-latest
+    # `ubuntu-latest` 가 26.04 로 올라가면서 여기서 쓰는 Playwright 가 브라우저를
+    # 못 깐다. Playwright 를 올릴 때까지 지원되는 판에 묶어 둔다.
+    runs-on: ubuntu-24.04
     needs: backend
     services:
       postgres:
