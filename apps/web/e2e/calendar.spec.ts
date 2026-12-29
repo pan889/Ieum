@@ -1,4 +1,4 @@
-import { createIssue, createProject, expect, pickProject, projectKey, signIn, test } from './fixtures'
+import { createIssue, createProject, expect, pickProject, projectKey, saveDate, signIn, test } from './fixtures'
 
 /**
  * 달력 (A18, M5).
@@ -25,12 +25,10 @@ async function setDates(
 ) {
   await page.goto(`/issues/${issueKey}`)
   if (dates.start !== undefined) {
-    await page.getByLabel(/^start$/i).fill(dates.start)
-    await expect(page.getByLabel(/^start$/i)).toHaveValue(dates.start)
+    await saveDate(page, 'start', dates.start)
   }
   if (dates.due !== undefined) {
-    await page.getByLabel(/^due$/i).fill(dates.due)
-    await expect(page.getByLabel(/^due$/i)).toHaveValue(dates.due)
+    await saveDate(page, 'due', dates.due)
   }
 }
 
@@ -74,8 +72,7 @@ test('고친 날짜가 달력에 그대로 반영된다', async ({ page, console
 
   // 날짜를 지우면 달력에서 빠지고, **빠졌다는 사실이 적힌다.**
   await page.goto(`/issues/${issue}`)
-  await page.getByLabel(/^due$/i).fill('')
-  await expect(page.getByLabel(/^due$/i)).toHaveValue('')
+  await saveDate(page, 'due', '')
 
   await page.goto('/calendar')
   await pickProject(page, key)

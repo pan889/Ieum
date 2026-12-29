@@ -25,6 +25,7 @@ import {
   expect,
   pickProject,
   projectKey,
+  saveDate,
   signIn,
   test,
   uniqueKey,
@@ -74,9 +75,7 @@ test('기한이 지난 내 이슈가 요약 줄에서 세어진다', async ({ pa
   // 기본 워크플로우의 Start progress 는 **실행자를 담당자로 넣는다.**
   await page.getByRole('button', { name: /start progress/i }).click()
   await expect(page.getByRole('button', { name: /^Administrator$/ })).toBeVisible()
-  await page.getByLabel(/^due$/i).fill('2019-01-01')
-  // 값이 서버까지 갔는지 확인한 뒤에 옮긴다 — 저장은 onChange 로 나간다.
-  await expect(page.getByLabel(/^due$/i)).toHaveValue('2019-01-01')
+  await saveDate(page, 'due', '2019-01-01')
 
   await page.goto('/')
   await expect.poll(() => overdueCount(page)).toBe(before + 1)

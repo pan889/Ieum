@@ -1,4 +1,4 @@
-import { createIssue, createProject, expect, pickProject, projectKey, signIn, test } from './fixtures'
+import { createIssue, createProject, expect, pickProject, projectKey, saveDate, signIn, test } from './fixtures'
 
 /**
  * 간트 (A17, M5).
@@ -23,10 +23,8 @@ async function setDates(
   due: string,
 ) {
   await page.goto(`/issues/${issueKey}`)
-  await page.getByLabel(/^start$/i).fill(start)
-  await expect(page.getByLabel(/^start$/i)).toHaveValue(start)
-  await page.getByLabel(/^due$/i).fill(due)
-  await expect(page.getByLabel(/^due$/i)).toHaveValue(due)
+  await saveDate(page, 'start', start)
+  await saveDate(page, 'due', due)
 }
 
 async function precede(

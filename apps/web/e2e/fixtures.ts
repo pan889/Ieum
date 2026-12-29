@@ -780,3 +780,19 @@ function crc32(data: Buffer): number {
   }
   return (crc ^ 0xffffffff) >>> 0
 }
+
+/**
+ * 이슈 상세의 날짜를 고치고 **서버가 받을 때까지** 기다린다.
+ *
+ * 칸은 저장이 끝나기 전에 고른 날을 먼저 보인다. 값만 보고 다른 주소로 떠나면
+ * 저장 요청이 끊겨, 날짜가 없는 이슈로 시험하게 된다.
+ */
+export async function saveDate(page: Page, field: 'start' | 'due', value: string): Promise<void> {
+  const input = page.getByLabel(new RegExp(`^${field}$`, 'i'))
+  const saved = page.waitForResponse(
+    (r) => r.request().method() === 'PATCH' && /\/issues\/[^/]+$/.test(new URL(r.url()).pathname),
+  )
+  await input.fill(value)
+  expect((await saved).ok()).toBe(true)
+  await expect(input).toHaveValue(value)
+}
