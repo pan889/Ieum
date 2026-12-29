@@ -99,7 +99,7 @@ decisions with `/readyz` —
 ## Upgrading
 
 ```bash
-cd <install-dir> && ./install.sh --version 1.2.2
+cd <install-dir> && ./install.sh --version 1.2.3
 ```
 
 Secrets are not regenerated. `compose.yml` is **replaced with the one from that
