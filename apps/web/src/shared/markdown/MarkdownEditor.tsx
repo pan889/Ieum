@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import clsx from 'clsx'
 
 import { useUserSearch } from '@/features/issues/hooks'
+import { isComposingKey } from '@/shared/keys/keys'
 
 import { Markdown } from './Markdown'
 import { Wysiwyg, type AttachTo } from './Wysiwyg'
@@ -246,7 +247,7 @@ export function MarkdownEditor({
                 requestAnimationFrame(() => { setMention(null); setSlash(null) })
               }}
               onKeyDown={(event) => {
-                if (open === null) return
+                if (open === null || isComposingKey(event.nativeEvent)) return
                 const count = open.entries.length
                 if (event.key === 'ArrowDown') {
                   event.preventDefault()

@@ -13,10 +13,19 @@ describe('windowBounds', () => {
   it('끝나는 날의 하루를 통째로 포함한다', () => {
     // 자정으로 보내면 9월 30일에 들어온 티켓이 전부 빠진다. 화면에는
     // "9월 30일까지" 라고 적혀 있으므로 그건 조용한 오답이다.
+    //
+    // 시험은 뉴욕 시간대로 돈다(`vite.config.ts`). 그 하루는 UTC 로 새벽
+    // 네 시부터다 — UTC 의 하루로 자르면 앞뒤로 네 시간씩 어긋난다.
     expect(windowBounds('2026-09-01', '2026-09-30')).toEqual({
-      starts_at: '2026-09-01T00:00:00Z',
-      ends_at: '2026-09-30T23:59:59Z',
+      starts_at: '2026-09-01T04:00:00.000Z',
+      ends_at: '2026-10-01T03:59:59.000Z',
     })
+  })
+
+  it('방금 들어온 티켓이 오늘까지의 창에 든다', () => {
+    const now = new Date(2026, 8, 30, 21, 0)
+    const window = defaultWindow(now)
+    expect(windowBounds(window.from, window.to).ends_at > now.toISOString()).toBe(true)
   })
 
   it('하루만 고른 것도 하루짜리 창이다', () => {

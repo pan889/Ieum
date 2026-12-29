@@ -12,6 +12,7 @@ import { useTranslation } from 'react-i18next'
 
 import type { PortalFormField } from '@ieum/api-client'
 
+import { NumberField } from '@/shared/ui/NumberField'
 import { Checkbox, Chip, Field, Select, Textarea } from '@/shared/ui/primitives'
 
 export type AnswerValue = string | number | boolean | string[] | null
@@ -67,14 +68,10 @@ export function PortalField({
 
     case 'number':
       return (
-        <Field
+        <NumberField
           {...common}
-          type="number"
-          value={asText(value)}
-          onChange={(event) => {
-            const parsed = Number(event.target.value)
-            onChange(event.target.value === '' || Number.isNaN(parsed) ? null : parsed)
-          }}
+          value={typeof value === 'number' ? value : null}
+          onChange={onChange}
         />
       )
 

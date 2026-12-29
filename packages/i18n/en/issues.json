@@ -116,6 +116,7 @@
   "attachments.uploading": "Uploading {name}…",
   "attachments.delete": "Remove attachment",
   "attachments.download": "Download",
+  "attachments.blocked": "Your browser blocked the new tab. Open it here:",
   "attachments.size": "{size}",
   "history.changed": "changed {field}",
   "history.from": "from {value}",

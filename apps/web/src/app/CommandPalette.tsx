@@ -15,7 +15,7 @@ import { useNavigate } from '@tanstack/react-router'
 import { useId, useMemo, useState, type KeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { swallow } from '@/shared/keys/keys'
+import { isComposingKey, swallow } from '@/shared/keys/keys'
 import { useHotkeys } from '@/shared/keys/useHotkeys'
 import { Card } from '@/shared/ui/primitives'
 
@@ -108,6 +108,7 @@ export function CommandPalette({ onClose, places }: Props) {
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>): void {
+    if (isComposingKey(event.nativeEvent)) return
     // `Esc` 는 위의 모달 스코프가 갖는다 — 초점이 이 칸을 벗어나도 닫히게
     // 하려면 한 군데여야 한다.
     if (event.key === 'ArrowDown') {

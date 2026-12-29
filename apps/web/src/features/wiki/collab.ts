@@ -114,6 +114,17 @@ export class CollabSession {
       if (origin !== 'remote') this.sendSync((out) => { writeUpdate(out, update) })
     })
     this.awareness.on('change', () => { this.handlers.onPeers(this.peers()) })
+    // 내 상태가 바뀔 때마다 보낸다. **안 바뀌어도 15초마다 이 신호가 온다** —
+    // 상대는 30초 동안 소식이 없으면 나간 사람으로 치므로, 그 갱신을 안 보내면
+    // 가만히 읽고 있는 사람이 서로의 화면에서 사라진다.
+    this.awareness.on(
+      'update',
+      (change: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => {
+        if (origin === 'remote') return
+        const mine = [...change.added, ...change.updated, ...change.removed]
+        if (mine.includes(this.doc.clientID)) this.sendAwareness([this.doc.clientID])
+      },
+    )
   }
 
   /** 붙는다. 표를 받아 소켓을 열고, 끊기면 **새 표로** 다시 붙는다. */
@@ -148,7 +159,6 @@ export class CollabSession {
   /** 커서 위치를 알린다. 서버는 이 값의 뜻을 모르고 중계만 한다. */
   announceCaret(caret: number): void {
     this.awareness.setLocalStateField('caret', caret)
-    this.sendAwareness([this.doc.clientID])
   }
 
   /** 본문을 이 문자열로 만든다. **한 번의 편집으로** 넣는다. */
@@ -164,7 +174,6 @@ export class CollabSession {
     if (this.timer !== null) clearTimeout(this.timer)
     // 나간다고 알린다. 안 알리면 남의 화면에 내 커서가 30초 더 남는다.
     this.awareness.setLocalState(null)
-    this.sendAwareness([this.doc.clientID])
     this.socket?.close()
     this.doc.destroy()
   }

@@ -116,6 +116,7 @@
   "attachments.uploading": "{name} 올리는 중…",
   "attachments.delete": "첨부 삭제",
   "attachments.download": "내려받기",
+  "attachments.blocked": "브라우저가 새 탭을 막았습니다. 여기서 여세요:",
   "attachments.size": "{size}",
   "history.changed": "{field} 변경",
   "history.from": "{value} 에서",

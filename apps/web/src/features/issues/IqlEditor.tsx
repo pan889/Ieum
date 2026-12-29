@@ -6,6 +6,7 @@ import clsx from 'clsx'
 import type { IqlSuggestion } from '@ieum/api-client'
 import { searchApi } from '@/shared/api'
 import { describeErrorCode } from '@/shared/api/errors'
+import { isComposingKey } from '@/shared/keys/keys'
 import { Alert } from '@/shared/ui/primitives'
 
 import { applySuggestion, moveActive, samePlace } from './iqlComplete'
@@ -201,6 +202,7 @@ export function IqlEditor({
           requestAnimationFrame(() => { close() })
         }}
         onKeyDown={(event) => {
+          if (isComposingKey(event.nativeEvent)) return
           // 실행은 목록이 열려 있든 아니든 같은 키다.
           if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
             event.preventDefault()

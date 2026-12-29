@@ -58,7 +58,7 @@ test.describe('자동화 규칙', () => {
     await page.getByLabel(/^field$/i).selectOption({ label: 'Came in via' })
     await page.getByLabel(/^value$/i).selectOption({ label: 'Email' })
 
-    await page.getByLabel(/^new priority$/i).selectOption('5')
+    await page.getByLabel(/^new priority$/i).selectOption('1')
     await page.getByRole('button', { name: /^save$/i }).click()
 
     // 폼을 열어 봐야 아는 규칙은 목록이 아니다.
@@ -66,7 +66,7 @@ test.describe('자동화 규칙', () => {
     await expect(row).toBeVisible()
     await expect(row.getByText('A ticket comes in')).toBeVisible()
     await expect(row.getByText(/1 condition/)).toBeVisible()
-    await expect(row.getByText(/priority to 5/)).toBeVisible()
+    await expect(row.getByText(/priority to 1/)).toBeVisible()
   })
 
   test('참·거짓 항목의 값은 고르는 것이지 적는 것이 아니다', async ({ page }) => {
@@ -203,7 +203,7 @@ test.describe('규칙이 실제로 돈다', () => {
     await page.getByRole('button', { name: /add condition/i }).click()
     await page.getByLabel(/^field$/i).selectOption({ label: 'Came in via' })
     await page.getByLabel(/^value$/i).selectOption({ label: 'Portal' })
-    await page.getByLabel(/^new priority$/i).selectOption('5')
+    await page.getByLabel(/^new priority$/i).selectOption('1')
     await page.getByRole('button', { name: /^save$/i }).click()
     await expect(page.getByText('포털은 급하다')).toBeVisible()
 
@@ -224,7 +224,7 @@ test.describe('규칙이 실제로 돈다', () => {
     await signIn(page)
     await expect(async () => {
       await page.goto(`/issues/${issueKey}`)
-      await expect(page.getByLabel(/^priority$/i)).toHaveValue('5', { timeout: 3000 })
+      await expect(page.getByLabel(/^priority$/i)).toHaveValue('1', { timeout: 3000 })
     }).toPass({ timeout: 60_000 })
   })
 })

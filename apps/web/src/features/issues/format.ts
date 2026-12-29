@@ -16,6 +16,16 @@ export function priorityLabel(priority: number): string {
   return label || String(priority)
 }
 
+/**
+ * 고르는 목록에서의 우선순위 — `1 · 최고`.
+ *
+ * 숫자만 보이면 5 가 높은 것으로 읽힌다. 그렇다고 이름만 보이면 규칙의
+ * "이상·이하" 가 숫자를 견준다는 것을 알 수 없다. 둘 다 보인다.
+ */
+export function priorityOption(priority: number): string {
+  return `${String(priority)} · ${priorityLabel(priority)}`
+}
+
 /** 시각 없이 날짜만 있는 값. 기한(`due_date`)·작업일(`work_date`)이 이것이다. */
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/
 

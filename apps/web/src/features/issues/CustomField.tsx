@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import type { FieldDefinition } from '@ieum/api-client'
+import { NumberField } from '@/shared/ui/NumberField'
 import { Checkbox, Chip, Field, Select } from '@/shared/ui/primitives'
 
 import {
@@ -11,7 +12,6 @@ import {
   asStringList,
   maxLengthOf,
   optionsOf,
-  parseNumber,
   parseText,
   rangeOf,
   toggleOption,
@@ -47,14 +47,13 @@ export function CustomField({
     case 'number': {
       const { min, max } = rangeOf(definition)
       return (
-        <Field
+        <NumberField
           {...common}
-          type="number"
           className={inputClass}
           {...(min === undefined ? {} : { min })}
           {...(max === undefined ? {} : { max })}
-          value={asInputText(value)}
-          onChange={(e) => { onChange(parseNumber(e.target.value)) }}
+          value={typeof value === 'number' ? value : null}
+          onChange={onChange}
         />
       )
     }

@@ -9,13 +9,16 @@ import type {
 } from '@ieum/api-client'
 import { SWIMLANE_FIELDS } from '@ieum/api-client'
 import clsx from 'clsx'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { priorityLabel } from '@/features/issues/format'
 import { useUserNames, useWorkflowStates } from '@/features/issues/hooks'
+import { invalidateIssueViews } from '@/features/issues/invalidate'
 import { boardsApi, issuesApi } from '@/shared/api'
 import { describeError } from '@/shared/api/errors'
+import { swallow } from '@/shared/keys/keys'
+import { useHotkeys } from '@/shared/keys/useHotkeys'
 import { Alert, Badge, Button, Card, Select } from '@/shared/ui/primitives'
 
 import { columnTarget, stateFitsColumn } from './columnTarget'
@@ -67,7 +70,7 @@ export function BoardScreen() {
       // 단추가 다시 눌리는데, 화면의 카드는 아직 **옛 `version`** 을 들고
       // 있다. 그 값으로 다음 이동을 보내면 서버가 "누가 먼저 고쳤다"(409)
       // 로 막는다 — 아무도 안 고쳤는데.
-      return queryClient.invalidateQueries({ queryKey: ['boards', 'content', boardId] })
+      return invalidateIssueViews(queryClient)
     },
     onError: (error) => { setMoveError(describeError(error)); },
   })
@@ -419,6 +422,21 @@ function MoveDialog({
   onPick: (transitionId: string) => void
 }) {
   const { t } = useTranslation(['boards', 'issues', 'common'])
+  const dialog = useRef<HTMLDivElement>(null)
+
+  // 키보드로 여는 길("상태 변경")이 있으므로 닫는 길도 키보드에 있어야 한다.
+  // 모달이라 아래(전역 `c`·`/`)를 통째로 덮는다(`ShortcutHelp` 와 같다).
+  useHotkeys({ escape: onCancel, 'mod+k': swallow }, { modal: true, whileTyping: ['mod+k'] })
+
+  // 초점을 안으로 옮기고, 닫을 때 있던 자리로 돌려준다.
+  useEffect(() => {
+    const cameFrom = document.activeElement
+    dialog.current?.focus()
+    return () => {
+      if (cameFrom instanceof HTMLElement && cameFrom.isConnected) cameFrom.focus()
+    }
+  }, [])
+
   const transitions = useQuery({
     queryKey: ['issues', 'transitions', card.id, card.version],
     queryFn: () => issuesApi.transitions(card.id),
@@ -433,10 +451,12 @@ function MoveDialog({
   return (
     <div className="fixed inset-0 z-10 flex items-center justify-center bg-black/40 p-4">
       <Card
+        ref={dialog}
         role="dialog"
         aria-modal="true"
         aria-label={t('issues:transition.title')}
-        className="w-full max-w-sm"
+        tabIndex={-1}
+        className="w-full max-w-sm outline-none"
       >
         <h2 className="text-sm font-medium">
           {column === null ? card.key : `${card.key} → ${column.name}`}

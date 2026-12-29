@@ -1,4 +1,4 @@
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -15,10 +15,12 @@ import { CustomField } from './CustomField'
 import type { FieldValue } from './customFields'
 import { priorityLabel } from './format'
 import { useFieldDefinitions, useIssueTypes } from './hooks'
+import { invalidateIssueViews } from './invalidate'
 
 export function NewIssueScreen() {
   const { t } = useTranslation(['issues', 'common'])
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   // `?parent=ENG-1` 로 들어오면 상위 이슈를 미리 채운다. 상세 화면의
   // "하위 이슈 만들기" 가 이 경로로 보낸다.
   const search = useSearch({ from: '/issues/new' })
@@ -72,6 +74,7 @@ export function NewIssueScreen() {
       })
     },
     onSuccess: (issue) => {
+      void invalidateIssueViews(queryClient)
       void navigate({ to: '/issues/$issueKey', params: { issueKey: issue.key } })
     },
   })

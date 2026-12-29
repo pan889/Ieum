@@ -245,7 +245,9 @@ export function RequestTypes({
                 const reserved = RESERVED.includes(field.key)
                 return (
                   <div
-                    key={`${field.key}-${String(index)}`}
+                    // 자리가 곧 키다. 값을 키에 넣으면 글자마다 줄이 새로
+                    // 만들어져 입력 칸이 초점을 잃는다(`SlaScreen` 과 같다).
+                    key={index}
                     className="flex flex-wrap items-end gap-2 rounded border border-border p-2"
                   >
                     <Field

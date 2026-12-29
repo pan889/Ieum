@@ -1,4 +1,4 @@
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { BulkEditResult } from '@ieum/api-client'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -20,6 +20,7 @@ import { FilterBar } from './FilterBar'
 import { SavedFilters } from './SavedFilters'
 import { formatDate, formatRelative, priorityLabel, categoryTone } from './format'
 import { useUserNames } from './hooks'
+import { invalidateIssueViews } from './invalidate'
 import type { GroupField, IssueGroup } from './grouping'
 import { GROUP_FIELDS, groupRows } from './grouping'
 import { EMPTY_FILTERS, toIql } from './iql'
@@ -109,6 +110,7 @@ export function IssuesScreen() {
     void navigate({ to: '/issues', search: next, replace: true })
   }
 
+  const queryClient = useQueryClient()
   const results = useQuery({
     queryKey: ['issues', 'search', activeIql, cursor],
     queryFn: () => searchApi.search({ iql: activeIql, limit: 50, ...(cursor ? { cursor } : {}) }),
@@ -164,7 +166,11 @@ export function IssuesScreen() {
   // 짚은 줄로 **초점을 옮긴다.** 스크롤은 브라우저가 알아서 한다.
   useEffect(() => {
     if (rowAt < 0) return
-    rowsRef.current[rowAt]?.focus()
+    const row = rowsRef.current[rowAt]
+    // 줄 안의 체크박스나 링크를 눌러 짚은 것이면 초점은 이미 제자리다. 줄로
+    // 끌어오면 스페이스로 고르기도, Tab 으로 지나가기도 끊긴다.
+    if (!row || row.contains(document.activeElement)) return
+    row.focus()
   }, [rowAt])
 
 
@@ -283,7 +289,7 @@ export function IssuesScreen() {
           onApplied={(result) => {
             setBulkResult(result)
             setSelected([])
-            void results.refetch()
+            void invalidateIssueViews(queryClient)
           }}
         />
       ) : null}

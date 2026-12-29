@@ -132,7 +132,7 @@ function GroupCard({
   onRemove: () => void
 }) {
   const { t } = useTranslation(['admin', 'common'])
-  const managed = group.source === 'idp'
+  const managed = group.source !== 'local'
   const [confirming, setConfirming] = useState(false)
 
   return (

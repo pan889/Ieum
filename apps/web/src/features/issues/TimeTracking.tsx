@@ -11,6 +11,7 @@ import { Alert, Button, Card, Field } from '@/shared/ui/primitives'
 import { formatDuration, parseDuration } from './duration'
 import { formatDate } from './format'
 import { useUserNames } from './hooks'
+import { invalidateIssueViews } from './invalidate'
 
 export function TimeTracking({
   issueId,
@@ -66,8 +67,7 @@ export function TimeTracking({
       issuesApi.change(issueId, { estimate_minutes: estimateMinutes }, version),
     onSuccess: () => {
       setEstimateDraft(null)
-      refresh()
-      void queryClient.invalidateQueries({ queryKey: ['issues', 'detail'] })
+      void invalidateIssueViews(queryClient)
     },
   })
 

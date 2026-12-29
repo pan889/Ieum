@@ -20,6 +20,7 @@ import {
   parseGoals,
   parseWorkingHours,
   pauseNames,
+  NEW_RULE,
 } from './SlaScreen'
 
 describe('parseDuration', () => {
@@ -176,5 +177,12 @@ describe('escalationsReady', () => {
         { at_percent: 100, action: 'notify' },
       ]),
     ).toBe(false)
+  })
+})
+
+describe('NEW_RULE', () => {
+  it('새 규칙은 가장 높은 우선순위로 올린다', () => {
+    // 1 이 최고다. 5 로 시작하면 저장은 되는데 아무 티켓도 안 올린다.
+    expect(NEW_RULE).toMatchObject({ action: 'raise_priority', priority: 1 })
   })
 })

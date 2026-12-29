@@ -1,5 +1,5 @@
 import { RouterProvider } from '@tanstack/react-router'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -13,9 +13,10 @@ import { useAuthStore } from '@/features/auth/store'
 import { PortalApp } from '@/features/portal/PortalApp'
 import { SurveyScreen } from '@/features/portal/SurveyScreen'
 import { lastPortal } from '@/features/portal/routes'
-import { authApi, deskApi } from '@/shared/api'
-import { hasCode } from '@/shared/api/errors'
+import { authApi, deskApi, usersApi } from '@/shared/api'
+import { describeError, hasCode, isTemporary } from '@/shared/api/errors'
 import { i18next, setLocale, type Locale } from '@/shared/i18n'
+import { Alert, Button } from '@/shared/ui/primitives'
 
 import { router } from './router'
 
@@ -30,6 +31,7 @@ export function App() {
   const stage = useAuthStore((s) => s.stage)
   const setStage = useAuthStore((s) => s.setStage)
   const setUser = useAuthStore((s) => s.setUser)
+  const queryClient = useQueryClient()
 
   // 초대 수락은 로그인 **전에** 여는 화면이다. 인증 단계와 무관하게 먼저
   // 가른다 — 라우터에 넣으면 로그인한 사람만 초대를 받을 수 있게 된다.
@@ -67,6 +69,9 @@ export function App() {
       return
     }
     if (!me.isError) return
+    // 서버가 잠깐 못 답한 것으로 "로그인 안 됨" 이라고 단정하지 않는다. 세션은
+    // 그대로인데 로그인 화면이 떠서 비밀번호를 다시 치게 된다.
+    if (isTemporary(me.error)) return
     const required = hasCode(me.error, 'auth.mfa_required')
     const enrollmentRequired = hasCode(me.error, 'auth.mfa_enrollment_required')
     // 둘 다 아니면 그냥 로그인이 안 된 것이다.
@@ -91,6 +96,23 @@ export function App() {
     }
   }, [userLocale])
 
+  // 시간대를 한 번도 안 정한 계정이면 이 브라우저의 것으로 채운다. 달력의
+  // 지연 표시, 검색의 `startOfDay()`, 아침 요약 메일이 이 값으로 "오늘" 을
+  // 자르는데, 계정은 UTC 로 만들어진다 — 서울에서는 아침 9시까지 어제다.
+  //
+  // **UTC 일 때만** 채운다. 이미 정해진 값을 출장지의 노트북이 바꾸면 안 된다.
+  // 실패하면 조용히 둔다. 다음에 열 때 다시 채운다.
+  const userTimezone = me.data?.timezone
+  useEffect(() => {
+    if (userTimezone !== 'UTC') return
+    const here = Intl.DateTimeFormat().resolvedOptions().timeZone
+    if (!here || here === 'UTC') return
+    usersApi.updateMe({ timezone: here }).then(
+      (updated) => { queryClient.setQueryData(['auth', 'me'], updated) },
+      () => undefined,
+    )
+  }, [userTimezone, queryClient])
+
   if (invited) return <AcceptInviteScreen />
   if (surveyed) return <SurveyScreen />
   // 세션이 열리면 stage 가 바뀌므로 이 화면은 스스로 물러난다. **실패했을 때는
@@ -114,6 +136,15 @@ export function App() {
   // 새로고침 때는 `unknown` 단계가 이미 같은 화면을 보여 준다.
   if (stage === 'authenticated' && !me.data && !me.isError) {
     return <BootScreen />
+  }
+
+  if (
+    (stage === 'unknown' || stage === 'authenticated') &&
+    !me.data &&
+    me.isError &&
+    isTemporary(me.error)
+  ) {
+    return <UnreachableScreen error={me.error} onRetry={() => { void me.refetch() }} />
   }
 
   // **고객 계정이 내부 앱에 들어왔다.** `/auth/me` 는 고객에게도 200 을
@@ -148,6 +179,7 @@ export function App() {
 function CustomerElsewhereScreen() {
   const { t } = useTranslation(['desk', 'common'])
   const reset = useAuthStore((s) => s.reset)
+  const queryClient = useQueryClient()
   const remembered = lastPortal()
 
   // 이 브라우저가 마지막으로 본 창구를 알면 **바로 보낸다.** 링크만 두면,
@@ -205,11 +237,27 @@ function CustomerElsewhereScreen() {
         onClick={() => {
           void authApi.logout().finally(() => {
             reset()
+            // `AppShell` 의 로그아웃과 같다. 안 버리면 다음 사람이 로그인할 때
+            // 앞사람의 `me` 가 캐시에서 먼저 나온다.
+            queryClient.clear()
           })
         }}
       >
         {t('common:nav.signOut')}
       </button>
+    </div>
+  )
+}
+
+/** 서버가 잠깐 답하지 않는다. 로그인은 그대로일 수 있으므로 다시 묻게 한다. */
+function UnreachableScreen({ error, onRetry }: { error: unknown; onRetry: () => void }) {
+  const { t } = useTranslation(['common'])
+  return (
+    <div className="mx-auto flex min-h-dvh max-w-md flex-col items-start justify-center gap-3 px-4">
+      <Alert>{describeError(error)}</Alert>
+      <Button variant="secondary" onClick={onRetry}>
+        {t('common:action.retry')}
+      </Button>
     </div>
   )
 }

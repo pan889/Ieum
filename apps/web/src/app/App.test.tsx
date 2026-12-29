@@ -9,15 +9,18 @@
  */
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ApiError } from '@ieum/api-client'
 import { useAuthStore } from '@/features/auth/store'
 
 import { App } from './App'
 
 // `vi.mock` 의 팩토리는 끌어올려지므로 위에서 만든 변수를 못 본다.
-const { authApi } = vi.hoisted(() => ({
+const { authApi, deskApi, usersApi } = vi.hoisted(() => ({
+  usersApi: { updateMe: vi.fn() },
+  deskApi: { myPortals: vi.fn() },
   authApi: {
     me: vi.fn(),
     completeSso: vi.fn(),
@@ -26,7 +29,7 @@ const { authApi } = vi.hoisted(() => ({
   },
 }))
 
-vi.mock('@/shared/api', () => ({ authApi, deskApi: { myPortals: vi.fn() } }))
+vi.mock('@/shared/api', () => ({ authApi, deskApi, usersApi }))
 vi.mock('@/shared/i18n', () => ({ i18next: { language: 'en' }, setLocale: vi.fn() }))
 // 문구가 아니라 **무엇을 말하는가**를 본다. 카탈로그를 고쳐도 안 깨진다.
 vi.mock('react-i18next', () => ({
@@ -50,11 +53,12 @@ vi.mock('@/features/portal/SurveyScreen', () => ({ SurveyScreen: () => null }))
 function arriveAt(url: string) {
   window.history.replaceState({}, '', url)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  return render(
+  render(
     <QueryClientProvider client={client}>
       <App />
     </QueryClientProvider>,
   )
+  return client
 }
 
 const tokens = (over: { mfa_required?: boolean; mfa_enrollment_required?: boolean } = {}) => ({
@@ -141,5 +145,74 @@ describe('App / SSO 콜백에서 나가기', () => {
 
     expect(await screen.findByText('app-shell')).toBeInTheDocument()
     expect(window.location.pathname).toBe('/')
+  })
+})
+
+describe('App / 서버가 잠깐 답하지 않을 때', () => {
+  it('로그인 화면으로 내쫓지 않고, 다시 시도하면 앱이 선다', async () => {
+    authApi.me.mockRejectedValueOnce(new ApiError(503, { code: 'common.http_error' }))
+    authApi.me.mockResolvedValue({ id: 'u1', is_customer: false, locale: 'en' })
+    arriveAt('/')
+
+    const retry = await screen.findByRole('button', { name: 'common:action.retry' })
+    expect(screen.queryByText('login-screen')).toBeNull()
+
+    fireEvent.click(retry)
+    expect(await screen.findByText('app-shell')).toBeInTheDocument()
+  })
+
+  it('401 은 로그인 화면이다', async () => {
+    authApi.me.mockRejectedValue(new ApiError(401, { code: 'auth.unauthenticated' }))
+    arriveAt('/')
+    expect(await screen.findByText('login-screen')).toBeInTheDocument()
+  })
+})
+
+describe('App / 고객 계정이 내부 주소로 왔을 때', () => {
+  it('로그아웃하면 캐시도 버린다', async () => {
+    // 남겨 두면 다음에 로그인한 사람의 앱이 앞사람의 `me` 로 선다.
+    localStorage.clear()
+    authApi.me.mockResolvedValue({ id: 'c1', is_customer: true, locale: 'en' })
+    authApi.logout.mockResolvedValue(undefined)
+    deskApi.myPortals.mockResolvedValue([])
+    const client = arriveAt('/')
+
+    fireEvent.click(await screen.findByRole('button', { name: 'common:nav.signOut' }))
+
+    expect(await screen.findByText('login-screen')).toBeInTheDocument()
+    expect(client.getQueryData(['auth', 'me'])).toBeUndefined()
+  })
+})
+
+describe('App / 시간대', () => {
+  // 시험의 시간대는 `America/New_York` 이다(vite.config.ts).
+  const account = (timezone: string) => ({ id: 'u1', locale: 'en', timezone, is_customer: false })
+
+  it('안 정한 계정(UTC)이면 이 브라우저의 것으로 채운다', async () => {
+    authApi.me.mockResolvedValue(account('UTC'))
+    usersApi.updateMe.mockResolvedValue(account('America/New_York'))
+    const client = arriveAt('/')
+
+    await waitFor(() => {
+      expect(client.getQueryData(['auth', 'me'])).toMatchObject({ timezone: 'America/New_York' })
+    })
+    expect(usersApi.updateMe).toHaveBeenCalledTimes(1)
+    expect(usersApi.updateMe).toHaveBeenCalledWith({ timezone: 'America/New_York' })
+  })
+
+  it('이미 정해진 시간대는 건드리지 않는다', async () => {
+    authApi.me.mockResolvedValue(account('Asia/Seoul'))
+    arriveAt('/')
+
+    expect(await screen.findByText('app-shell')).toBeInTheDocument()
+    expect(usersApi.updateMe).not.toHaveBeenCalled()
+  })
+
+  it('못 채워도 앱은 선다', async () => {
+    authApi.me.mockResolvedValue(account('UTC'))
+    usersApi.updateMe.mockRejectedValue(new Error('down'))
+    arriveAt('/')
+
+    expect(await screen.findByText('app-shell')).toBeInTheDocument()
   })
 })

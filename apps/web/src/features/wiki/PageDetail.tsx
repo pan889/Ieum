@@ -249,6 +249,9 @@ function PageEditor({
     queryFn: () => wikiApi.pages.draft.get(page.id),
     // 열 때 한 번만 본다. 자동 저장이 계속 덮어쓰므로 다시 받을 이유가 없다.
     staleTime: Infinity,
+    // 닫으면 버린다. 남겨 두면 다시 열 때 **그 사이 자동 저장된 글이 아니라**
+    // 처음 열었을 때의 초안이 나오고, 이어 쓰면 새 초안을 옛 글로 덮는다.
+    gcTime: 0,
     refetchOnWindowFocus: false,
   })
 

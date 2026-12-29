@@ -19,7 +19,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { AutomationAction, AutomationCondition, AutomationTrigger } from '@ieum/api-client'
 
-import { freshCondition, ruleReady } from './AutomationScreen'
+import { NEW_ACTION, freshCondition, ruleReady } from './AutomationScreen'
 
 const PRIORITY_ACTION: AutomationAction[] = [{ kind: 'set_priority', priority: 5 }]
 
@@ -139,5 +139,11 @@ describe('freshCondition', () => {
       // `summary` 만 빈 글자로 시작한다 — 적으라고 두는 자리다.
       expect(ruleReady(form({ conditions: [row] }))).toBe(field !== 'summary')
     }
+  })
+})
+
+describe('NEW_ACTION', () => {
+  it('새 조치는 가장 높은 우선순위로 올린다', () => {
+    expect(NEW_ACTION).toEqual({ kind: 'set_priority', priority: 1 })
   })
 })

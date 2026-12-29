@@ -34,6 +34,12 @@ import { useAuthStore } from '@/features/auth/store'
 
 import { queryClient } from './queryClient'
 
+/** 로그인하지 않아도 보이는 포털의 것 — 창구 이름과 요청 폼. 누구의 것도 아니다. */
+function isPublicPortalQuery([area, slug, what]: readonly unknown[]): boolean {
+  if (area !== 'portal' || slug === 'mine') return false
+  return what === undefined || what === 'request-types' || what === 'form' || what === 'articles'
+}
+
 export const apiClient = new ApiClient({
   // 개발은 vite 프록시로 same-origin, 배포는 같은 도메인에서 서빙한다.
   baseUrl: import.meta.env.VITE_API_BASE_URL ?? '',
@@ -48,11 +54,20 @@ export const apiClient = new ApiClient({
    * `me` 가 401 을 받아 여기로 온다. 그때 캐시를 통째로 버리면 함께 날아가던
    * 조회(고객 포털의 게스트 화면)가 소리 없이 취소되고, 버릴 남의 데이터는
    * 애초에 없다.
+   *
+   * 고객 포털에서는 **공개된 것을 남긴다**(`isPublicPortalQuery`). 전부 버리면
+   * 포털이 처음부터 다시 서면서, 보내기를 누른 고객의 답이 오류 한 줄 없이
+   * 사라진다.
    */
   onSessionLost: () => {
     const { stage, reset } = useAuthStore.getState()
     reset()
-    if (stage !== 'unknown' && stage !== 'anonymous') queryClient.clear()
+    if (stage === 'unknown' || stage === 'anonymous') return
+    if (!window.location.pathname.startsWith('/portal/')) {
+      queryClient.clear()
+      return
+    }
+    queryClient.removeQueries({ predicate: (query) => !isPublicPortalQuery(query.queryKey) })
   },
 })
 

@@ -8,7 +8,7 @@
  */
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { IssueSummary } from '@ieum/api-client'
@@ -118,5 +118,28 @@ describe('IssuesScreen / 질의가 밖에서 바뀔 때', () => {
 
     await waitFor(() => { expect(screen.queryByText(/^bulk:/)).toBeNull() })
     expect(await screen.findByText('summary B-1')).toBeInTheDocument()
+  })
+})
+
+describe('IssuesScreen / 초점', () => {
+  beforeEach(() => {
+    search.mockResolvedValue({ items: [row('A-1'), row('A-2')], next_cursor: null, total: null })
+  })
+
+  it('줄 안의 체크박스가 초점을 뺏기지 않는다', async () => {
+    show()
+    const boxes = await screen.findAllByRole('checkbox', { name: 'issues:bulk.select' })
+    act(() => { boxes[1]?.focus() })
+    expect(boxes[1]).toHaveFocus()
+    expect(boxes[1]?.closest('tr')).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('`j` 는 그대로 다음 줄로 초점을 옮긴다', async () => {
+    show()
+    const boxes = await screen.findAllByRole('checkbox', { name: 'issues:bulk.select' })
+    fireEvent.keyDown(document.body, { key: 'j' })
+    expect(boxes[0]?.closest('tr')).toHaveFocus()
+    fireEvent.keyDown(document.body, { key: 'j' })
+    expect(boxes[1]?.closest('tr')).toHaveFocus()
   })
 })

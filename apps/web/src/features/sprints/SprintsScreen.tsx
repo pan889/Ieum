@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next'
 
 import type { IssueSummary, Project, Sprint, SprintState } from '@ieum/api-client'
 
+import { invalidateIssueViews } from '@/features/issues/invalidate'
 import { ProjectPicker } from '@/features/projects/ProjectPicker'
 import { searchApi, sprintsApi } from '@/shared/api'
 import { describeError } from '@/shared/api/errors'
@@ -82,11 +83,18 @@ export function SprintsScreen() {
   })
 
   /** 목록·백로그·번다운이 한 번에 어긋나지 않게 같이 새로 받는다. */
-  const refresh = async () => {
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['sprints'] }),
-      queryClient.invalidateQueries({ queryKey: ['boards'] }),
-    ])
+  const refresh = () => invalidateIssueViews(queryClient)
+
+  /**
+   * 고른 이슈와 스프린트는 **그 프로젝트의 것**이다. 남겨 두면 안 보이는 옛
+   * 프로젝트의 이슈가 새 프로젝트의 스프린트로 함께 실려 간다.
+   */
+  const pickProject = (next: Project) => {
+    setProject(next)
+    setPicked([])
+    setTarget('')
+    setOpened(null)
+    setClosing(null)
   }
 
   const create = useMutation({
@@ -164,7 +172,7 @@ export function SprintsScreen() {
     <section className="mx-auto flex max-w-4xl flex-col gap-5">
       <PageHeader title={t('sprints:title')} />
 
-      <ProjectPicker label={t('issues:list.project')} chosen={project} onPick={setProject} />
+      <ProjectPicker label={t('issues:list.project')} chosen={project} onPick={pickProject} />
 
       {/* **빈 화면을 그냥 비워 두지 않는다.** 프로젝트를 고르기 전의 이
           화면은 제목 한 줄과 고르는 줄만 남은 백지였고, 처음 온 사람은

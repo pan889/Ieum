@@ -10,6 +10,7 @@ import { describeError, fieldOfError } from '@/shared/api/errors'
 import { RichText } from '@/shared/markdown/RichText'
 import { MarkdownEditor } from '@/shared/markdown/MarkdownEditor'
 import { WatchButton } from '@/features/notifications/WatchButton'
+import { DateField } from '@/shared/ui/DateField'
 import { Alert, Badge, Button, Card, Checkbox, Field, Select } from '@/shared/ui/primitives'
 
 import { Approvals } from './Approvals'
@@ -19,7 +20,7 @@ import { Attachments } from './Attachments'
 import { Development } from './Development'
 import { LinkedDocs } from './LinkedDocs'
 import { CustomField } from './CustomField'
-import { changedFields, type FieldValue } from './customFields'
+import { changedFields, sameValue, type FieldValue } from './customFields'
 import { Relations } from './Relations'
 import { TimeTracking } from './TimeTracking'
 import { pick } from '@/shared/keys/catalog'
@@ -27,6 +28,7 @@ import { useShortcuts } from '@/shared/keys/useHotkeys'
 
 import { categoryTone, formatDateTime, priorityLabel } from './format'
 import { useFieldDefinitions, useUserNames, useUserSearch } from './hooks'
+import { invalidateIssueViews } from './invalidate'
 
 export function IssueDetailScreen() {
   const { issueKey } = useParams({ from: '/issues/$issueKey' })
@@ -70,9 +72,7 @@ export function IssueDetailScreen() {
   }
 
   const data = issue.data
-  const invalidate = () => {
-    void queryClient.invalidateQueries({ queryKey: ['issues'] })
-  }
+  const invalidate = () => invalidateIssueViews(queryClient)
 
   /**
    * **이슈가 바뀌면 아래를 통째로 새로 세운다(`key`).**
@@ -143,12 +143,14 @@ const ASSIGN_KEYS = pick(['detailAssignee', 'detailPriority'])
 const STATUS_KEYS = pick(['detailStatus'])
 const DETAIL_GROUP = 'keys.groupDetail'
 
-function SummaryAndDescription({ issue, onSaved }: { issue: Issue; onSaved: () => void }) {
+function SummaryAndDescription({ issue, onSaved }: { issue: Issue; onSaved: () => Promise<void> }) {
   const { t } = useTranslation(['issues', 'common'])
   const [editing, setEditing] = useState(false)
 
   const [summary, setSummary] = useState(issue.summary)
   const [description, setDescription] = useState(issue.description ?? '')
+  //: 편집을 연 순간의 이슈. 저장할 때 무엇 위에 고친 것인지 말하는 데 쓴다.
+  const [opened, setOpened] = useState(issue)
 
   /**
    * 편집을 연다. **단추와 `e` 가 같은 길을 쓴다.**
@@ -167,8 +169,9 @@ function SummaryAndDescription({ issue, onSaved }: { issue: Issue; onSaved: () =
     if (editing) return
     setSummary(issue.summary)
     setDescription(issue.description ?? '')
+    setOpened(issue)
     setEditing(true)
-  }, [editing, issue.summary, issue.description])
+  }, [editing, issue])
 
   // 편집 중에는 위에서 멈추므로 눌러 두고 있어도 초안이 멀쩡하다.
   useShortcuts(
@@ -178,10 +181,22 @@ function SummaryAndDescription({ issue, onSaved }: { issue: Issue; onSaved: () =
   )
 
   const save = useMutation({
-    mutationFn: () =>
+    mutationFn: () => {
       // version 을 같이 보낸다. 남이 먼저 고쳤으면 409 로 막힌다.
-      issuesApi.change(issue.id, { summary, description: description || null }, issue.version),
-    onSuccess: () => { setEditing(false); onSaved() },
+      //
+      // **편집하는 사이에도 이슈는 새로 받아진다**(다른 칸을 고치거나 절전에서
+      // 깨어나면). 그때 최신 version 을 보내면 동료가 쓴 글을 409 없이 덮는다.
+      // 고치는 두 칸이 연 순간과 다르면 연 순간의 version 으로 보내 막히게 한다.
+      // 두 칸이 그대로면 최신이 맞다 — 상태만 옮긴 것까지 막을 이유가 없다.
+      const untouched =
+        issue.summary === opened.summary && issue.description === opened.description
+      return issuesApi.change(
+        issue.id,
+        { summary, description: description || null },
+        untouched ? issue.version : opened.version,
+      )
+    },
+    onSuccess: () => { setEditing(false); void onSaved() },
   })
 
   if (!editing) {
@@ -232,7 +247,7 @@ function SummaryAndDescription({ issue, onSaved }: { issue: Issue; onSaved: () =
   )
 }
 
-function Transitions({ issue, onMoved }: { issue: Issue; onMoved: () => void }) {
+function Transitions({ issue, onMoved }: { issue: Issue; onMoved: () => Promise<void> }) {
   // 값을 고르지 않고 **첫 전이 단추로 데려간다.** 어느 상태로 갈지는
   // 워크플로가 정하므로 키 하나가 대신 고를 수 있는 것이 아니다.
   const firstMove = useRef<HTMLDivElement>(null)
@@ -296,7 +311,7 @@ function Transitions({ issue, onMoved }: { issue: Issue; onMoved: () => void }) 
   )
 }
 
-function Details({ issue, onSaved }: { issue: Issue; onSaved: () => void }) {
+function Details({ issue, onSaved }: { issue: Issue; onSaved: () => Promise<void> }) {
   const { t } = useTranslation(['issues', 'sprints'])
   const names = useUserNames([issue.assignee_id, issue.reporter_id])
   const [assigning, setAssigning] = useState(false)
@@ -318,7 +333,7 @@ function Details({ issue, onSaved }: { issue: Issue; onSaved: () => void }) {
   const assign = useMutation({
     mutationFn: (userId: string | null) =>
       issuesApi.change(issue.id, { assignee_id: userId }, issue.version),
-    onSuccess: () => { setAssigning(false); onSaved() },
+    onSuccess: () => { setAssigning(false); void onSaved() },
   })
 
   const setPriority = useMutation({
@@ -331,11 +346,20 @@ function Details({ issue, onSaved }: { issue: Issue; onSaved: () => void }) {
     onSuccess: onSaved,
   })
 
+  const queryClient = useQueryClient()
   const setDates = useMutation({
-    mutationFn: (changes: { start_date?: string | null; due_date?: string | null }) =>
-      issuesApi.change(issue.id, changes, issue.version),
+    // 시작일 다음에 곧바로 기한을 고치는 일이 흔하다. 앞의 것이 끝나고 새
+    // version 을 받은 뒤에 보내야 자기 저장에 자기가 409 로 막히지 않는다.
+    scope: { id: `issue-dates-${issue.id}` },
+    mutationFn: (changes: { start_date?: string | null; due_date?: string | null }) => {
+      const latest = queryClient.getQueryData<Issue>(['issues', 'detail', issue.key])
+      return issuesApi.change(issue.id, changes, latest?.version ?? issue.version)
+    },
     onSuccess: onSaved,
   })
+  // 새로 받을 때까지는 보낸 값을 보인다. 안 그러면 고른 날짜가 한 번 되돌아간다.
+  const dates = { start_date: issue.start_date, due_date: issue.due_date }
+  if (setDates.isPending) Object.assign(dates, setDates.variables)
 
   /**
    * 이 프로젝트의 스프린트. **이름을 여기서 맞춘다.**
@@ -410,7 +434,8 @@ function Details({ issue, onSaved }: { issue: Issue; onSaved: () => void }) {
       </Row>
 
       <Row label={t('issues:detail.reporter')}>
-        {names.data?.get(issue.reporter_id) ?? '…'}
+        {/* 게스트가 낸 티켓에는 보고자가 없다. `…` 는 "불러오는 중" 이다. */}
+        {issue.reporter_id === null ? '—' : (names.data?.get(issue.reporter_id) ?? '…')}
       </Row>
 
       <Row label={t('issues:detail.priority')}>
@@ -460,25 +485,21 @@ function Details({ issue, onSaved }: { issue: Issue; onSaved: () => void }) {
       {/*
         **날짜는 고칠 수 있어야 한다.** 만들 때만 적을 수 있으면 달력은
         대부분 비어 있고, 잘못 적은 날은 영영 잘못 적힌 채로 남는다.
-        `date` 입력은 빈 값을 빈 문자열로 주므로 그때는 `null` 을 보낸다 —
-        여기서는 그게 "지워라" 다(PATCH 의 `changes` 안이라 뜻이 갈리지 않는다).
+        비우면 `null` 을 보낸다 — 여기서는 그게 "지워라" 다(PATCH 의 `changes`
+        안이라 뜻이 갈리지 않는다).
       */}
       <Row label={t('issues:detail.start')}>
-        <input
-          type="date"
-          aria-label={t('issues:detail.start')}
-          className="w-full rounded-md border border-border bg-surface px-2 py-1 text-xs text-fg"
-          value={issue.start_date ?? ''}
-          onChange={(e) => { setDates.mutate({ start_date: e.target.value || null }) }}
+        <DateField
+          label={t('issues:detail.start')}
+          value={dates.start_date}
+          onCommit={(next) => { setDates.mutate({ start_date: next }) }}
         />
       </Row>
       <Row label={t('issues:detail.due')}>
-        <input
-          type="date"
-          aria-label={t('issues:detail.due')}
-          className="w-full rounded-md border border-border bg-surface px-2 py-1 text-xs text-fg"
-          value={issue.due_date ?? ''}
-          onChange={(e) => { setDates.mutate({ due_date: e.target.value || null }) }}
+        <DateField
+          label={t('issues:detail.due')}
+          value={dates.due_date}
+          onCommit={(next) => { setDates.mutate({ due_date: next }) }}
         />
       </Row>
       <Row label={t('issues:detail.progress')}>{`${String(issue.progress)}%`}</Row>
@@ -515,20 +536,27 @@ function Details({ issue, onSaved }: { issue: Issue; onSaved: () => void }) {
  * 저장은 한 번에 모아서 한다. 필드마다 즉시 PATCH 하면 값 하나 고칠 때마다
  * 이슈 버전이 올라가고, 옆 사람이 편집 중이면 버전 충돌로 튕긴다.
  */
-function CustomFields({ issue, onSaved }: { issue: Issue; onSaved: () => void }) {
+function CustomFields({ issue, onSaved }: { issue: Issue; onSaved: () => Promise<void> }) {
   const { t } = useTranslation(['issues'])
   const definitions = useFieldDefinitions(issue.project_id, issue.type_id)
   //: 사용자가 건드린 필드만. 나머지는 저장된 값을 그대로 보여준다.
   const [draft, setDraft] = useState<Record<string, FieldValue>>({})
+  //: 첫 칸을 건드린 순간의 이슈. 설명 편집과 같은 이유로 들고 있는다.
+  const [opened, setOpened] = useState(issue)
 
   const save = useMutation({
-    mutationFn: () =>
-      issuesApi.update(
+    mutationFn: () => {
+      const fields = changedFields(issue.custom_fields, draft)
+      const untouched = Object.keys(fields).every((key) =>
+        sameValue(issue.custom_fields[key], opened.custom_fields[key]),
+      )
+      return issuesApi.update(
         issue.id,
-        { custom_fields: changedFields(issue.custom_fields, draft) },
-        issue.version,
-      ),
-    onSuccess: () => { setDraft({}); onSaved() },
+        { custom_fields: fields },
+        untouched ? issue.version : opened.version,
+      )
+    },
+    onSuccess: () => { setDraft({}); void onSaved() },
   })
 
   const rows = definitions.data ?? []
@@ -556,6 +584,7 @@ function CustomFields({ issue, onSaved }: { issue: Issue; onSaved: () => void })
               : ((issue.custom_fields[definition.key] ?? null) as FieldValue)
           }
           onChange={(value) => {
+            if (Object.keys(draft).length === 0) setOpened(issue)
             setDraft((prev) => ({ ...prev, [definition.key]: value }))
           }}
         />
@@ -570,13 +599,19 @@ function CustomFields({ issue, onSaved }: { issue: Issue; onSaved: () => void })
         </Alert>
       ) : null}
       {dirty ? (
-        <Button
-          className="self-start"
-          loading={save.isPending}
-          onClick={() => { save.mutate() }}
-        >
-          {t('issues:detail.saveFields')}
-        </Button>
+        <div className="flex gap-2">
+          <Button loading={save.isPending} onClick={() => { save.mutate() }}>
+            {t('issues:detail.saveFields')}
+          </Button>
+          {/* 남이 먼저 고쳐 막혔을 때 그 값을 보러 돌아갈 길이다. */}
+          <Button
+            variant="ghost"
+            disabled={save.isPending}
+            onClick={() => { setDraft({}); save.reset() }}
+          >
+            {t('issues:detail.cancel')}
+          </Button>
+        </div>
       ) : null}
     </div>
   )
@@ -810,7 +845,10 @@ function Comments({
             <li key={comment.id} className="flex flex-col gap-1">
               <div className="flex items-center gap-2 text-xs text-muted">
                 <span className="font-medium text-fg">
-                  {authors.data?.get(comment.author_id) ?? '…'}
+                  {/* 게스트와 자동화가 쓴 글에는 작성자가 없다. */}
+                  {comment.author_id === null
+                    ? '—'
+                    : (authors.data?.get(comment.author_id) ?? '…')}
                 </span>
                 <span>{formatDateTime(comment.created_at)}</span>
                 {comment.edited_at ? <span>({t('issues:comment.edited')})</span> : null}
