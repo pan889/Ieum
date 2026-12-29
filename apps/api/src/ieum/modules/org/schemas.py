@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ProjectCreateRequest(BaseModel):
@@ -122,6 +122,12 @@ class RoleAssignRequest(BaseModel):
     scope_id: UUID | None = None
     principal_kind: str = Field(pattern="^(user|group)$")
     principal_id: UUID
+
+    @model_validator(mode="after")
+    def _scope_needs_an_id(self) -> Self:
+        if self.scope_kind != "global" and self.scope_id is None:
+            raise ValueError("scope_id is required unless scope_kind is global")
+        return self
 
 
 class PermissionDefResponse(BaseModel):

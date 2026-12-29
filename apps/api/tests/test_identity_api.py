@@ -5,6 +5,8 @@ auth.md 7절의 "테스트 필수 항목"을 여기서 고정한다.
 
 from __future__ import annotations
 
+import asyncio
+from collections import Counter
 from datetime import timedelta
 from typing import Any, ClassVar
 from uuid import UUID, uuid4
@@ -296,6 +298,51 @@ class TestApiTokens:
         denied = await app_client.get(f"{BASE}/users", headers=token_headers)
         assert denied.status_code == 403, denied.text
 
+    async def test_lists_and_search_stay_within_the_scopes_too(
+        self, app_client: httpx.AsyncClient
+    ) -> None:
+        """목록은 검사가 아니라 필터로 거른다. 그 길에서 스코프를 빼먹으면
+        단건은 403 인데 목록·검색에는 제목이 그대로 나온다."""
+        headers = await self._mfa_headers(app_client)
+        project = await app_client.post(
+            f"{BASE}/projects", json={"key": "SECR", "name": "Secret"}, headers=headers
+        )
+        assert project.status_code == 201, project.text
+
+        async def seen_with(*scopes: str) -> list[str]:
+            issued = await app_client.post(
+                f"{BASE}/tokens", json={"name": "t", "scopes": list(scopes)}, headers=headers
+            )
+            assert issued.status_code == 201, issued.text
+            listed = await app_client.get(
+                f"{BASE}/projects",
+                headers={"Authorization": f"Bearer {issued.json()['secret']}"},
+            )
+            assert listed.status_code == 200, listed.text
+            return [p["key"] for p in listed.json()["items"]]
+
+        assert "SECR" in await seen_with("org.project.view")
+        assert await seen_with("identity.user.view") == []
+
+    async def test_a_read_only_token_shows_when_it_was_last_used(
+        self, app_client: httpx.AsyncClient
+    ) -> None:
+        """읽기 라우트는 커밋하지 않는다. 거기에 맡기면 날마다 쓰는 토큰이
+        "쓴 적 없음" 으로 보이고, 사람은 그걸 지운다."""
+        headers = await self._mfa_headers(app_client)
+        issued = await app_client.post(
+            f"{BASE}/tokens",
+            json={"name": "reader", "scopes": ["identity.user.view"]},
+            headers=headers,
+        )
+        used = await app_client.get(
+            f"{BASE}/users", headers={"Authorization": f"Bearer {issued.json()['secret']}"}
+        )
+        assert used.status_code == 200, used.text
+
+        listed = (await app_client.get(f"{BASE}/tokens", headers=headers)).json()
+        assert [t["last_used_at"] is not None for t in listed] == [True]
+
     async def test_token_cannot_issue_another_token(self, app_client: httpx.AsyncClient) -> None:
         """step-up 은 '사람이 방금 MFA 를 통과했다' 는 뜻이다. 토큰은 못 한다.
 
@@ -399,6 +446,44 @@ class TestProfile:
         # 무엇을 고를 수 있는지 함께 말해 준다.
         assert "en" in body["details"]["supported"]
 
+    async def test_only_what_was_sent_changes(self, app_client: httpx.AsyncClient) -> None:
+        """시간대를 바꾸는 길이 없어 달력·검색·다이제스트가 모두 UTC 였다."""
+        headers = _auth(await _login(app_client))
+
+        async def patch(body: dict[str, str]) -> tuple[str, str]:
+            r = await app_client.patch(f"{BASE}/users/me", json=body, headers=headers)
+            assert r.status_code == 200, r.text
+            return r.json()["locale"], r.json()["timezone"]
+
+        assert await patch({"locale": "ko"}) == ("ko", "UTC")
+        assert await patch({"timezone": "Asia/Seoul"}) == ("ko", "Asia/Seoul")
+        assert await patch({"locale": "en"}) == ("en", "Asia/Seoul")
+        assert await patch({}) == ("en", "Asia/Seoul")
+
+        me = await app_client.get(f"{BASE}/auth/me", headers=_auth(await _login(app_client)))
+        assert me.json()["timezone"] == "Asia/Seoul"
+
+    @pytest.mark.parametrize("name", ["Asia/Nowhere", "Asia", "../x", "", "localtime"])
+    async def test_a_made_up_time_zone_is_refused(
+        self, app_client: httpx.AsyncClient, name: str
+    ) -> None:
+        """읽는 쪽은 모르는 이름을 UTC 로 본다. 저장해 버리면 설정은 다른 값인데
+        시각은 UTC 인 상태가 조용히 이어진다. 초대할 때도 같은 문을 지난다."""
+        headers = _auth(await _login(app_client))
+        await _enroll_totp(app_client, headers)
+        for r in (
+            await app_client.patch(f"{BASE}/users/me", json={"timezone": name}, headers=headers),
+            await app_client.post(
+                f"{BASE}/users/invite",
+                json={"email": "z@example.com", "display_name": "Z", "timezone": name},
+                headers=headers,
+            ),
+        ):
+            assert r.status_code == 422, r.text
+            assert r.json()["error"]["code"] == "identity.unknown_timezone"
+        me = await app_client.get(f"{BASE}/auth/me", headers=headers)
+        assert me.json()["timezone"] == "UTC"
+
     async def test_requires_authentication(self, app_client: httpx.AsyncClient) -> None:
         r = await app_client.patch(f"{BASE}/users/me", json={"locale": "ko"})
         assert r.status_code == 401
@@ -466,6 +551,61 @@ class TestMFAAttemptLimitOverHttp:
         assert (await client.get(f"{BASE}/auth/me", headers=pending)).status_code == 403
 
 
+class TestLimitsHoldUnderConcurrency:
+    """세고 나서 적는 제한은 **동시에 보내면** 뚫린다.
+
+    전부 "아직 상한 전" 을 읽고 함께 통과했다. 1회용 코드도 같은 이유로 여러
+    세션을 열었다.
+    """
+
+    async def test_wrong_mfa_codes_sent_at_once_stop_at_the_limit(
+        self, app_client: httpx.AsyncClient, settings: Settings
+    ) -> None:
+        await _enroll_totp(app_client, _auth(await _login(app_client)))
+        pending = _auth(await _login(app_client))
+        found = await asyncio.gather(
+            *(
+                app_client.post(
+                    f"{BASE}/auth/mfa/verify", headers=pending, json={"code": f"{i:06d}"}
+                )
+                for i in range(settings.mfa_max_attempts * 4)
+            )
+        )
+        assert Counter(r.status_code for r in found)[422] == settings.mfa_max_attempts
+
+    async def test_one_code_opens_one_session(self, app_client: httpx.AsyncClient) -> None:
+        opened = _auth(await _login(app_client))
+        secret = await _enroll_totp(app_client, opened)
+        codes = (await app_client.post(f"{BASE}/auth/mfa/backup-codes", headers=opened)).json()
+
+        # 등록 때 쓴 스텝보다 뒤의 코드라야 통한다.
+        totp = pyotp.TOTP(secret).at(utcnow() + timedelta(seconds=30))
+        for code in (totp, codes["codes"][0]):
+            waiting = [_auth(await _login(app_client)) for _ in range(4)]
+            found = await asyncio.gather(
+                *(
+                    app_client.post(f"{BASE}/auth/mfa/verify", headers=h, json={"code": code})
+                    for h in waiting
+                )
+            )
+            assert Counter(r.status_code for r in found)[204] == 1
+
+    @pytest.mark.parametrize("email", [ADMIN_EMAIL, "nobody@example.com"])
+    async def test_wrong_passwords_sent_at_once_stop_at_the_limit(
+        self, app_client: httpx.AsyncClient, settings: Settings, email: str
+    ) -> None:
+        """없는 계정도 똑같이 줄을 선다. 다르면 그 차이로 가입 여부가 샌다."""
+        found = await asyncio.gather(
+            *(
+                app_client.post(
+                    f"{BASE}/auth/login", json={"email": email, "password": f"wrong-{i}"}
+                )
+                for i in range(settings.login_max_attempts * 3)
+            )
+        )
+        assert Counter(r.status_code for r in found)[401] == settings.login_max_attempts
+
+
 class TestForwardedFor:
     """`X-Forwarded-For` 의 **왼쪽은 클라이언트가 쓴 값**이다.
 
@@ -486,6 +626,31 @@ class TestForwardedFor:
             )
             codes.append(r.status_code)
         assert codes[-1] == 429, codes
+
+    async def test_moving_around_inside_one_ipv6_network_does_not_dodge_it(
+        self, app_client: httpx.AsyncClient, settings: Settings
+    ) -> None:
+        """회선 하나가 /64 를 통째로 받는다. 주소마다 세면 한 대가 요청마다 새
+        주소를 써서 한 번도 안 막힌다."""
+        codes = [
+            (
+                await app_client.post(
+                    f"{BASE}/auth/login",
+                    json={"email": ADMIN_EMAIL, "password": "wrong-password"},
+                    headers={"X-Forwarded-For": f"2001:db8:1:1::{i + 1:x}"},
+                )
+            ).status_code
+            for i in range(settings.login_max_attempts + 1)
+        ]
+        assert codes == [401] * settings.login_max_attempts + [429]
+
+        # 옆 회선은 상관없다.
+        elsewhere = await app_client.post(
+            f"{BASE}/auth/login",
+            json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD},
+            headers={"X-Forwarded-For": "2001:db8:1:2::1"},
+        )
+        assert elsewhere.status_code == 200, elsewhere.text
 
     async def test_the_audit_log_records_the_proxied_address(
         self, app_client: httpx.AsyncClient

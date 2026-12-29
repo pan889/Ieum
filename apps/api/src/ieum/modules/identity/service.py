@@ -32,6 +32,7 @@ from ieum.core.crypto import (
 from ieum.core.exceptions import (
     AuthenticationError,
     ConflictError,
+    IeumError,
     MFAEnrollmentRequiredError,
     MFARequiredError,
     NotFoundError,
@@ -51,7 +52,7 @@ from ieum.core.permissions import (
     get_permission_service,
     registry,
 )
-from ieum.core.time import in_seconds, utcnow
+from ieum.core.time import in_seconds, is_known_zone, utcnow
 from ieum.modules.identity import audit, oidc, saml, webauthn
 from ieum.modules.identity import events as identity_events
 from ieum.modules.identity import permissions as perms
@@ -100,6 +101,8 @@ BACKUP_CODE_COUNT = 10
 BACKUP_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 BACKUP_CODE_LENGTH = 10
 TOTP_VALID_WINDOW = 1  # ±1 스텝 (auth.md 3절)
+#: IdP 가 정본을 쥔 그룹. `idp` 는 로그인 클레임, `scim` 은 프로비저닝이다.
+MANAGED_GROUP_SOURCES = ("idp", "scim")
 MFA_SECRET_PURPOSE = "mfa.totp"  # noqa: S105 - HKDF 용도 라벨이지 비밀번호가 아니다
 
 
@@ -168,8 +171,11 @@ class AuthService:
         사용자 열거를 막기 위해 "없는 계정"과 "틀린 비밀번호"의 응답을 구분하지
         않는다. 둘 다 같은 예외·같은 지연으로 끝난다 (auth.md 2절).
         """
+        await self._attempts.serialize(email=email, ip=ip)
         await self._guard_rate_limit(email=email, ip=ip)
-        user = await self._users.get_by_email(email)
+        # 잠근 채로 읽는다. 비밀번호를 바꾸는 중이면 끝날 때까지 기다렸다가 새
+        # 해시로 확인한다 — 안 그러면 옛 비밀번호로 연 세션이 폐기 뒤에 생긴다.
+        user = await self._users.lock_by_email(email)
 
         if user is None or user.password_hash is None:
             # 계정이 없어도 해시 검증과 동일한 시간을 쓴다. 타이밍으로 존재가 새면 안 된다.
@@ -236,6 +242,12 @@ class AuthService:
         그게 의도다 (auth.md 1절).
         """
         token_hash = hash_token(refresh_token)
+        user_id = await self._sessions.user_id_for_refresh_hash(token_hash)
+        if user_id is None:
+            raise AuthenticationError("리프레시 토큰이 유효하지 않다.")
+        # 사람 → 세션 순서로 잠근다. 일괄 폐기가 이 회전을 기다렸다가 새 세션까지
+        # 함께 끊게 하고, 폐기가 먼저면 여기서 폐기된 행을 보게 한다.
+        user = await self._users.lock(user_id)
         row = await self._sessions.get_by_refresh_hash(token_hash)
         if row is None:
             raise AuthenticationError("리프레시 토큰이 유효하지 않다.")
@@ -269,7 +281,6 @@ class AuthService:
         if row.expires_at <= utcnow():
             raise AuthenticationError("리프레시 토큰이 만료됐다.")
 
-        user = await self._users.get(row.user_id)
         if user is None or not user.is_active:
             raise AuthenticationError("계정을 사용할 수 없다.")
 
@@ -294,9 +305,13 @@ class AuthService:
 
     async def logout(self, *, session_id: UUID) -> None:
         row = await self._sessions.get(session_id)
-        if row is None or row.revoked_at is not None:
+        if row is None:
             return
-        row.revoked_at = utcnow()
+        await self._users.lock(row.user_id)
+        # 계열로 끊는다. 이 요청이 도는 사이 토큰이 회전했으면 살아 있는 것은
+        # 이 행이 아니라 그 뒤를 이은 세션이다.
+        if not await self._sessions.revoke_family(row.family_id):
+            return
         self._audit.record(
             action=audit.LOGOUT, actor_id=row.user_id, target_type="session", target_id=row.id
         )
@@ -315,6 +330,9 @@ class AuthService:
         요소를 요구했는지(`amr`/`acr`)까지 확인한 결과를 받는다 — 위임을
         켰다는 사실만으로 통과시키면 비밀번호 하나로 민감 작업이 열린다.
         """
+        locked = await self._users.lock(user.id)
+        if locked is None or not locked.is_active:
+            raise AuthenticationError("계정을 사용할 수 없다.")
         enrolled = await self._mfa.has_any_confirmed(user.id)
         enforced = user.require_mfa or await org.mfa_required_for(
             self._s, user_id=user.id, group_ids=await self._users.group_ids_for(user.id)
@@ -338,11 +356,17 @@ class AuthService:
 
         **남의 세션인지 여기서 본다.** 라우터에서 보면 서비스를 다시 쓸 때
         빠진다 — 세션 id 만 알면 아무나 끊을 수 있게 된다.
+
+        **계열로 끊는다.** 목록을 받은 뒤 그 기기가 토큰을 회전했으면 이 행은
+        이미 닫혀 있고, 살아 있는 것은 그 뒤를 이은 세션이다. 행만 보면 끊었다고
+        답하고 그 기기는 그대로 쓴다.
         """
         row = await self._sessions.get(session_id)
-        if row is None or row.user_id != user_id or row.revoked_at is not None:
+        if row is None or row.user_id != user_id:
             return False
-        row.revoked_at = utcnow()
+        await self._users.lock(user_id)
+        if not await self._sessions.revoke_family(row.family_id):
+            return False
         self._audit.record(
             action=audit.SESSION_REVOKED,
             actor_id=actor_id,
@@ -458,18 +482,18 @@ class AuthService:
         )
 
     async def _guard_rate_limit(self, *, email: str, ip: str | None) -> None:
-        failures = await self._attempts.recent_failures(
-            email=email, ip=ip, window_seconds=self._settings.login_attempt_window_seconds
+        wait = await self._attempts.blocked_for(
+            email=email,
+            ip=ip,
+            window_seconds=self._settings.login_attempt_window_seconds,
+            limit=self._settings.login_max_attempts,
+            account_limit=self._settings.login_account_max_attempts,
         )
-        if failures >= self._settings.login_max_attempts:
-            # 잠그지 않고 지연시킨다. 잠그면 타인이 남의 계정을 잠글 수 있다.
-            # 그래서 계정만이 아니라 (계정, IP) 쌍으로 센다 — 다른 곳에서 남이
-            # 틀린 횟수로 본인이 막히면 그게 곧 잠금이다(`recent_failures`).
-            raise RateLimitedError(
-                retry_after_seconds=min(
-                    2 ** (failures - self._settings.login_max_attempts + 1), 300
-                )
-            )
+        if wait is not None:
+            # 계정을 잠그지 않는다. 잠그면 타인이 남의 계정을 잠글 수 있다. 무엇을
+            # 세는지는 `blocked_for` 에 있다. 막힌 시도는 실패로 적지 않으므로
+            # 창이 지나면 저절로 풀리고, 알려 주는 시각이 그 시각이다.
+            raise RateLimitedError(retry_after_seconds=wait)
 
     async def _fail_login(
         self, *, email: str, ip: str | None, reason: str, user: User | None = None
@@ -593,7 +617,11 @@ class MFAService:
         빨리 뚫린다. 로그인 제한과 같은 꼴로(창 안의 실패 수, 넘으면 429)
         **코드를 보기 전에** 막는다. 보고 나서 막으면 맞는 코드에만 다른 답이
         나가 제한이 무의미해진다.
+
+        **사람 단위로 한 번에 하나씩 본다.** 줄을 안 세우면 동시에 보낸 만큼
+        상한을 넘겨 찍어 볼 수 있고, 1회용 코드 하나가 여러 세션을 연다.
         """
+        await self._users.lock(user_id)
         row = await self._sessions.get(session_id)
         if row is None or row.user_id != user_id or row.revoked_at is not None:
             raise AuthenticationError("세션이 유효하지 않다.")
@@ -626,15 +654,19 @@ class MFAService:
         아는 사람뿐이다 — 남이 아무 계정이나 잠글 수 있는 꼴은 아니다.
 
         따로 표를 두지 않고 이미 남기는 `auth.mfa.failed` 감사 기록을 센다.
+        코드를 넣은 것(`target_type="session"`)만 센다 — 인증기 서명은 찍어서
+        맞힐 수 없으므로, 말썽인 패스키가 코드 입력까지 막게 두지 않는다.
         """
-        window = self._settings.login_attempt_window_seconds
-        failures = await self._audit.count_recent(
-            action=audit.MFA_FAILED, actor_id=user_id, window_seconds=window
+        wait = await self._audit.blocked_for(
+            action=audit.MFA_FAILED,
+            target_type="session",
+            actor_id=user_id,
+            window_seconds=self._settings.login_attempt_window_seconds,
+            limit=self._settings.mfa_max_attempts,
         )
-        limit = self._settings.mfa_max_attempts
-        if failures >= limit:
-            log.warning("auth.mfa_rate_limited", user_id=str(user_id), failures=failures)
-            raise RateLimitedError(retry_after_seconds=min(2 ** (failures - limit + 1), 300))
+        if wait is not None:
+            log.warning("auth.mfa_rate_limited", user_id=str(user_id), retry_after=wait)
+            raise RateLimitedError(retry_after_seconds=wait)
 
     # ── WebAuthn / 패스키 ───────────────────────────────────────
 
@@ -747,7 +779,23 @@ class MFAService:
         return challenge.options_json
 
     async def verify_webauthn(self, *, user_id: UUID, session_id: UUID, response_json: str) -> None:
-        """인증기 응답으로 2차 요소를 통과시킨다."""
+        """인증기 응답으로 2차 요소를 통과시킨다. 실패도 감사에 남는다."""
+        try:
+            await self._verify_webauthn(
+                user_id=user_id, session_id=session_id, response_json=response_json
+            )
+        except IeumError as exc:
+            self._audit.record(
+                action=audit.MFA_FAILED,
+                actor_id=user_id,
+                target_type="mfa_credential",
+                metadata={"kind": "webauthn", "reason": exc.code},
+            )
+            raise
+
+    async def _verify_webauthn(
+        self, *, user_id: UUID, session_id: UUID, response_json: str
+    ) -> None:
         challenge = await self._take_challenge(session_id)
         credential_id = webauthn.credential_id_of(response_json)
         credential = await self._mfa.by_webauthn_credential_id(credential_id)
@@ -967,6 +1015,7 @@ class UserService:
         normalized = normalize_email(email)
         if await self._users.email_exists(normalized):
             raise ConflictError("이미 등록된 이메일이다.", code="identity.email_taken")
+        self._require_known_zone(timezone)
 
         user = User(
             email=normalized,
@@ -1121,8 +1170,19 @@ class UserService:
         )
         return user
 
-    async def update_profile(self, *, user_id: UUID, locale: str | None = None) -> User:
-        """본인이 자기 설정을 바꾼다.
+    @staticmethod
+    def _require_known_zone(timezone: str) -> None:
+        if not is_known_zone(timezone):
+            raise ValidationError(
+                f"그런 시간대는 없다: {timezone}",
+                code="identity.unknown_timezone",
+                details={"value": timezone},
+            )
+
+    async def update_profile(
+        self, *, user_id: UUID, locale: str | None = None, timezone: str | None = None
+    ) -> User:
+        """본인이 자기 설정을 바꾼다. `None` 은 "안 바꾼다" 다.
 
         언어는 **서버에 남아야** 한다. 브라우저에만 두면 다른 기기에서 다시
         영어로 열리고, 무엇보다 알림 메일이 수신자 언어로 안 나간다 — 서버는
@@ -1147,6 +1207,16 @@ class UserService:
                 target_type="user",
                 target_id=user_id,
                 metadata={"locale": locale},
+            )
+        if timezone is not None and timezone != user.timezone:
+            self._require_known_zone(timezone)
+            user.timezone = timezone
+            self._audit.record(
+                action=audit.USER_UPDATED,
+                actor_id=user_id,
+                target_type="user",
+                target_id=user_id,
+                metadata={"timezone": timezone},
             )
         return user
 
@@ -1325,7 +1395,7 @@ class GroupService:
             if not cleaned:
                 raise ValidationError("그룹 이름이 필요하다.", code="identity.group_name_required")
             if cleaned != group.name:
-                if group.source == "idp":
+                if group.source in MANAGED_GROUP_SOURCES:
                     raise ConflictError(
                         "IdP 가 관리하는 그룹은 이름을 바꿀 수 없다.",
                         code="identity.group_is_managed",
@@ -1430,8 +1500,11 @@ class GroupService:
         바꿔도 다음 로그인의 동기화가 **되돌린다** (`_sync_groups` 는 클레임에
         없는 IdP 그룹에서 사람을 뺀다). 되돌려질 변경을 받아 주면 화면은
         성공을 보여 주고 결과는 사라진다 — 그게 가장 나쁜 실패다.
+
+        SCIM 이 밀어 넣은 그룹도 같다. 손으로 넣은 사람은 IdP 가 모르는 사람이라
+        IdP 쪽에서 뺄 수도 없다.
         """
-        if group.source == "idp":
+        if group.source in MANAGED_GROUP_SOURCES:
             raise ConflictError(
                 "IdP 가 관리하는 그룹의 멤버는 여기서 바꿀 수 없다.",
                 code="identity.group_is_managed",
@@ -1548,8 +1621,8 @@ class ApiTokenService:
         # PAT 은 오래 사는 무기명 자격증명이다. 2차 요소 없이 발급하면
         # 비밀번호 하나가 새는 순간 만료 없는 접근 권한이 따라 나간다.
         # step-up(최근 5분 내 MFA)만으로는 부족하다 — MFA 를 아예 등록하지
-        # 않은 계정은 로그인 자체가 그 창을 채우기 때문이다.
-        if await MFARepository(self._s).confirmed_totp_for(actor.user_id) is None:
+        # 않은 계정은 로그인 자체가 그 창을 채우기 때문이다. 패스키도 2차 요소다.
+        if not await MFARepository(self._s).has_any_confirmed(actor.user_id):
             raise PermissionDeniedError(
                 "API 토큰을 발급하려면 2단계 인증을 먼저 등록해야 한다.",
                 code="identity.token_requires_mfa",
@@ -1641,6 +1714,10 @@ class ApiTokenService:
             or (now - row.last_used_at).total_seconds() > self.TOUCH_INTERVAL_SECONDS
         ):
             row.last_used_at = now
+            # 여기서 커밋한다. 라우트에 맡기면 읽기만 하는 토큰은 아무도 커밋하지
+            # 않아, 날마다 쓰는 토큰이 "쓴 적 없음" 으로 보인다. 인증은 요청의 첫
+            # 일이라 함께 나갈 다른 변경이 없다.
+            await self._s.commit()
 
         return Actor(
             user_id=user.id,
@@ -1841,16 +1918,18 @@ class SsoService:
         """
         linked = await self._providers.identity(provider.id, claims.subject)
         if linked is not None:
-            linked.last_login_at = utcnow()
-            user = await self._users.get(linked.user_id)
-            if user is None or not user.is_active:
+            user = await self._users.lock(linked.user_id)
+            if user is None:
                 raise AuthenticationError("계정을 사용할 수 없다.")
+            self._admit(user, provider)
+            linked.last_login_at = utcnow()
             return user
 
         if claims.email and provider.link_verified_email:
             # **검증된 이메일만** 이어 준다(claims 단계에서 이미 걸러진다).
-            existing = await self._users.get_by_email(claims.email)
+            existing = await self._users.lock_by_email(claims.email)
             if existing is not None:
+                self._admit(existing, provider)
                 self._providers.link(provider.id, existing.id, claims.subject)
                 self._audit.record(
                     action=audit.SSO_ACCOUNT_LINKED,
@@ -1871,7 +1950,39 @@ class SsoService:
             raise AuthenticationError(
                 "IdP 가 검증된 이메일을 주지 않았다.", code="auth.sso_email_required"
             )
+        if await self._users.email_exists(claims.email):
+            # 이메일로 잇지 않기로 한 IdP 다. 그 주소의 계정이 이미 있으면 새로
+            # 만들 수도 없다 — 안 물어보면 유일 제약에 걸려 500 이 된다.
+            raise AuthenticationError(
+                "이 이메일의 계정이 이미 있고, 이 IdP 는 이메일로 계정을 잇지 않는다.",
+                code="auth.sso_email_taken",
+            )
         return await self._provision(provider, claims)
+
+    def _admit(self, user: User, provider: IdentityProvider) -> None:
+        """이 계정으로 들어와도 되는가. **아무것도 잇거나 적기 전에** 본다.
+
+        뒤에서 보면 정지된 계정에 신원이 이어지고 "로그인 성공" 이 감사에 남은
+        뒤 모든 요청이 거절된다.
+
+        초대만 받은 사람은 여기서 활성화한다. 초대 링크가 증명하려던 것(그 주소의
+        주인이다)을 IdP 가 이미 증명했다. 세대를 올려 남은 초대장을 죽인다 —
+        안 그러면 나중에 계정이 다시 `invited` 가 될 때 되살아난다.
+        """
+        if user.status == "suspended":
+            raise AuthenticationError("정지된 계정이다.", code="auth.sso_account_suspended")
+        if user.status != "invited":
+            return
+        user.status = "active"
+        user.invite_generation += 1
+        self._audit.record(
+            action=audit.USER_ACTIVATED,
+            actor_id=user.id,
+            target_type="user",
+            target_id=user.id,
+            metadata={"provider": provider.name},
+        )
+        publish(self._s, identity_events.UserActivated(aggregate_id=user.id, email=user.email))
 
     async def _provision(self, provider: IdentityProvider, claims: Claims) -> User:
         assert claims.email is not None
@@ -1915,7 +2026,9 @@ class SsoService:
         """
         wanted: set[UUID] = set()
         current = await self._providers.idp_group_ids_for(user.id, provider.id)
-        for name in names:
+        # 같은 이름을 두 번 보내는 IdP 가 있다. 두 번 넣으면 유일 제약에 걸려
+        # 그 사람은 로그인할 때마다 500 을 본다.
+        for name in dict.fromkeys(names):
             group = await self._groups.get_by_name(name)
             if group is None:
                 group = self._groups.add(

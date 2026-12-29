@@ -41,8 +41,10 @@ from ieum.core.crypto import hash_token
 from ieum.core.ids import new_token
 from ieum.core.logging import get_logger
 from ieum.core.time import utcnow
-from ieum.modules.identity import scim
+from ieum.modules.identity import audit, scim
 from ieum.modules.identity.models import GroupMember, IdentityProvider, User, UserGroup
+from ieum.modules.identity.repository import AuditRepository, SessionRepository
+from ieum.modules.org import contracts as org
 
 log = get_logger(__name__)
 
@@ -88,6 +90,28 @@ async def provider_for_token(session: AsyncSession, raw: str) -> IdentityProvide
     return found
 
 
+def _record(
+    session: AsyncSession,
+    provider: IdentityProvider,
+    action: str,
+    *,
+    target_type: str,
+    target_id: UUID,
+    metadata: dict[str, object],
+) -> None:
+    """감사 기록. 사람이 한 일이 아니므로 행위자를 비우고 IdP 를 적는다.
+
+    프로비저닝은 아무도 보지 않는 데서 돈다 — "이 사람이 왜 막혔나" 의 답이
+    여기 말고는 어디에도 없다.
+    """
+    AuditRepository(session).record(
+        action=action,
+        target_type=target_type,
+        target_id=target_id,
+        metadata={"via": "scim", "provider": provider.name, **metadata},
+    )
+
+
 class ScimUsers:
     """SCIM 의 `/Users`."""
 
@@ -118,6 +142,14 @@ class ScimUsers:
         )
         self._s.add(row)
         await self._s.flush()
+        _record(
+            self._s,
+            self._p,
+            audit.USER_PROVISIONED,
+            target_type="user",
+            target_id=row.id,
+            metadata={"email": row.email, "active": row.is_active},
+        )
         log.info("scim.user.created", user=str(row.id), provider=str(self._p.id))
         return row
 
@@ -145,23 +177,26 @@ class ScimUsers:
         clash = await self._by_username(user_name)
         if clash is not None and clash.id != row.id:
             raise scim.ScimError(409, "이미 있는 userName 이다", scim_type="uniqueness")
+        before = _profile(row)
         row.email = user_name.lower()
         row.display_name = _display_name(body, fallback=user_name)
         external_id = _optional_str(body, "externalId")
         if external_id is not None:
             row.scim_external_id = external_id
-        _set_active(row, _active(body, default=row.is_active))
+        self._record_profile(row, before)
+        await self._set_active(row, _active(body, default=row.is_active))
         await self._s.flush()
         return row
 
     async def patch(self, user_id: UUID, ops: list[scim.PatchOp]) -> User:
         row = await self._owned(user_id)
+        before = _profile(row)
         for op in ops:
             if op.op == "remove" and op.path == "active":
                 # "active 를 지운다" 는 비활성화가 아니다. 짐작하지 않는다.
                 raise scim.ScimError(400, "active 는 지울 수 없다", scim_type="invalidValue")
             if op.path == "active":
-                _set_active(row, _truthy(op.value))
+                await self._set_active(row, _truthy(op.value))
             elif op.path == "username":
                 user_name = str(op.value or "").strip()
                 if not user_name:
@@ -176,17 +211,69 @@ class ScimUsers:
                 # `name.givenName` 등. 우리는 표시 이름 하나만 갖는다 —
                 # 조각을 받아 두고 안 쓰면 이름이 두 벌이 된다.
                 continue
+        self._record_profile(row, before)
         await self._s.flush()
         return row
 
     async def deactivate(self, user_id: UUID) -> None:
         """`DELETE`. **행을 지우지 않는다** — 위 모듈 설명 참조."""
         row = await self._owned(user_id)
-        _set_active(row, False)
+        await self._set_active(row, False)
         await self._s.flush()
         log.info("scim.user.deactivated", user=str(row.id), provider=str(self._p.id))
 
     # ── 내부 ────────────────────────────────────────────────────
+
+    async def _set_active(self, row: User, active: bool) -> None:
+        """`active` 를 우리 상태로. **삭제가 아니다.**
+
+        IdP 가 미는 계정은 언제나 `active` 아니면 `suspended` 다 — 초대 흐름을
+        거치지 않으므로 `invited` 가 될 일이 없다. 그래서 `pre_suspend_status`
+        를 볼 것도 없이 바로 정한다. 다만 **비워는 둔다** — 관리 콘솔에서 정지해
+        그 열이 채워진 계정을 IdP 가 되살릴 수 있고, 남겨 두면 다음 복구 때
+        지나간 값을 읽는다.
+
+        끄면 **세션도 끊는다.** `is_active` 검사가 요청을 막아 주지만 행이 살아
+        있으면 되살리는 순간 옛 브라우저가 재로그인 없이 이어진다(관리 화면의
+        정지와 같은 이유다). 바뀐 것이 없으면 아무것도 적지 않는다 — IdP 는 같은
+        값을 주기마다 다시 보낸다.
+        """
+        status = "active" if active else "suspended"
+        if row.status == status:
+            return
+        row.status = status
+        row.pre_suspend_status = "active" if not active else None
+        metadata: dict[str, object] = {"email": row.email}
+        if not active:
+            metadata["revoked_sessions"] = await SessionRepository(self._s).revoke_all_for_user(
+                row.id
+            )
+        _record(
+            self._s,
+            self._p,
+            audit.USER_REACTIVATED if active else audit.USER_SUSPENDED,
+            target_type="user",
+            target_id=row.id,
+            metadata=metadata,
+        )
+
+    def _record_profile(self, row: User, before: dict[str, object]) -> None:
+        """달라진 칸만 옛 값과 함께 적는다. 달라진 것이 없으면 적지 않는다."""
+        changed = {
+            key: {"from": before[key], "to": value}
+            for key, value in _profile(row).items()
+            if value != before[key]
+        }
+        if not changed:
+            return
+        _record(
+            self._s,
+            self._p,
+            audit.USER_UPDATED,
+            target_type="user",
+            target_id=row.id,
+            metadata={"email": row.email, "changed": changed},
+        )
 
     def _narrow(self, stmt: Select[tuple[User]], found: scim.Filter | None) -> Select[tuple[User]]:
         if found is None:
@@ -234,6 +321,7 @@ class ScimGroups:
         )
         self._s.add(row)
         await self._s.flush()
+        self._record_group(row, audit.GROUP_CREATED, {})
         await self._set_members(row, scim._member_ids(body.get("members")))
         log.info("scim.group.created", group=str(row.id), provider=str(self._p.id))
         return await self.view(row)
@@ -263,7 +351,7 @@ class ScimGroups:
         clash = await self._by_name(name)
         if clash is not None and clash.id != row.id:
             raise scim.ScimError(409, "이미 있는 displayName 이다", scim_type="uniqueness")
-        row.name = name
+        self._rename(row, name)
         # `PUT` 은 통째로 바꾸는 것이다. `members` 가 없으면 **비운다** —
         # 그게 스펙이고, 안 비우면 IdP 에서 뺀 사람이 계속 남는다.
         await self._set_members(row, scim._member_ids(body.get("members")))
@@ -280,7 +368,7 @@ class ScimGroups:
                 clash = await self._by_name(name)
                 if clash is not None and clash.id != row.id:
                     raise scim.ScimError(409, "이미 있는 displayName 이다", scim_type="uniqueness")
-                row.name = name
+                self._rename(row, name)
                 continue
             if op.op == "add":
                 await self._add_members(row, op.member_ids)
@@ -297,8 +385,15 @@ class ScimGroups:
         그룹에는 남길 기록이 없다(작성자도 이력도 아니다). 그리고 그룹에는
         역할이 붙으므로, 안 지우고 두면 IdP 에서 없앤 그룹이 계속 권한을
         준다 — 그게 SCIM 을 켜는 이유 중 하나다.
+
+        역할 할당은 따로 지운다. `principal_id` 는 FK 가 아니라서(사람일 수도
+        그룹일 수도 있다) 그룹만 지우면 할당 행이 남는다.
         """
         row = await self._owned(group_id)
+        dropped = await org.drop_principal_assignments(
+            self._s, principal_kind="group", principal_id=group_id
+        )
+        self._record_group(row, audit.GROUP_DELETED, {"dropped_assignments": dropped})
         await self._s.delete(row)
         await self._s.flush()
         log.info("scim.group.deleted", group=str(group_id), provider=str(self._p.id))
@@ -319,6 +414,37 @@ class ScimGroups:
         return GroupView(group=group, members=[(str(uid), name) for uid, name in rows])
 
     # ── 내부 ────────────────────────────────────────────────────
+
+    def _record_group(self, group: UserGroup, action: str, metadata: dict[str, object]) -> None:
+        _record(
+            self._s,
+            self._p,
+            action,
+            target_type="group",
+            target_id=group.id,
+            metadata={"name": group.name, **metadata},
+        )
+
+    def _rename(self, group: UserGroup, name: str) -> None:
+        if name == group.name:
+            return
+        previous = group.name
+        group.name = name
+        self._record_group(group, audit.GROUP_UPDATED, {"from": previous})
+
+    async def _join(self, group: UserGroup, user_id: UUID) -> None:
+        self._s.add(GroupMember(group_id=group.id, user_id=user_id))
+        self._record_group(group, audit.GROUP_MEMBER_ADDED, {"user": await self._label(user_id)})
+
+    async def _leave(self, group: UserGroup, member: GroupMember) -> None:
+        await self._s.delete(member)
+        self._record_group(
+            group, audit.GROUP_MEMBER_REMOVED, {"user": await self._label(member.user_id)}
+        )
+
+    async def _label(self, user_id: UUID) -> str:
+        user = await self._s.get(User, user_id)
+        return user.email if user else str(user_id)
 
     async def _by_name(self, name: str) -> UserGroup | None:
         return (
@@ -343,7 +469,7 @@ class ScimGroups:
         current = await self._members_of(group)
         for user_id in await self._resolve(ids):
             if user_id not in current:
-                self._s.add(GroupMember(group_id=group.id, user_id=user_id))
+                await self._join(group, user_id)
         await self._s.flush()
 
     async def _remove_members(self, group: UserGroup, ids: list[str]) -> None:
@@ -351,7 +477,7 @@ class ScimGroups:
         for user_id in await self._resolve(ids):
             row = current.get(user_id)
             if row is not None:
-                await self._s.delete(row)
+                await self._leave(group, row)
         await self._s.flush()
 
     async def _set_members(self, group: UserGroup, ids: list[str]) -> None:
@@ -359,10 +485,10 @@ class ScimGroups:
         current = await self._members_of(group)
         for user_id, row in current.items():
             if user_id not in wanted:
-                await self._s.delete(row)
+                await self._leave(group, row)
         for user_id in wanted:
             if user_id not in current:
-                self._s.add(GroupMember(group_id=group.id, user_id=user_id))
+                await self._join(group, user_id)
         await self._s.flush()
 
     async def _resolve(self, ids: list[str]) -> list[UUID]:
@@ -370,6 +496,8 @@ class ScimGroups:
 
         조용히 건너뛰면 IdP 는 "넣었다" 로 알고, 그 사람은 그룹의 권한을 못
         받는다 — 어디에도 안 남는 실패다.
+
+        같은 사람이 두 번 와도 한 번만 준다. 두 번 넣으면 유일 제약에 걸려 500 이다.
         """
         out: list[UUID] = []
         for raw in ids:
@@ -384,7 +512,8 @@ class ScimGroups:
                 raise scim.ScimError(
                     400, f"이 IdP 가 밀어 넣은 사용자가 아니다: {raw}", scim_type="invalidValue"
                 )
-            out.append(user_id)
+            if user_id not in out:
+                out.append(user_id)
         return out
 
 
@@ -441,17 +570,9 @@ def _truthy(value: Any) -> bool:
     return bool(value)
 
 
-def _set_active(row: User, active: bool) -> None:
-    """`active` 를 우리 상태로. **삭제가 아니다.**
-
-    IdP 가 미는 계정은 언제나 `active` 아니면 `suspended` 다 — 초대 흐름을
-    거치지 않으므로 `invited` 가 될 일이 없다. 그래서 `pre_suspend_status`
-    를 볼 것도 없이 바로 정한다. 다만 **비워는 둔다** — 관리 콘솔에서 정지해
-    그 열이 채워진 계정을 IdP 가 되살릴 수 있고, 남겨 두면 다음 복구 때
-    지나간 값을 읽는다.
-    """
-    row.status = "active" if active else "suspended"
-    row.pre_suspend_status = "active" if not active else None
+def _profile(row: User) -> dict[str, object]:
+    """감사에 남길 만큼 중요한 칸. 주소가 바뀌면 로그인하는 사람이 바뀐다."""
+    return {"email": row.email, "display_name": row.display_name}
 
 
 def stamp(value: datetime | None) -> str:

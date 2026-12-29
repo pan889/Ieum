@@ -18,6 +18,7 @@ HTTP 로** 붙어, IdP 가 보내는 순서 그대로 돌려 본다: 있는지 �
 from __future__ import annotations
 
 from typing import Any
+from uuid import UUID
 
 import httpx
 import pytest
@@ -25,9 +26,11 @@ import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from ieum.config import Settings
 from ieum.core.crypto import hash_token
 from ieum.core.ids import new_id, new_token
-from ieum.modules.identity.models import IdentityProvider, User
+from ieum.modules.identity.models import AuditLog, IdentityProvider, User
+from ieum.modules.org.models import Role, RoleAssignment
 
 PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
 USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User"
@@ -54,7 +57,7 @@ async def scim_token(engine: object) -> str:
     없고, 있어도 그건 다른 시험의 일이다.
     """
     token = new_token(16)
-    factory = async_sessionmaker(bind=engine, expire_on_commit=False)  # type: ignore[arg-type]
+    factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[arg-type]
     async with factory() as s:
         s.add(_provider_row(token))
         await s.commit()
@@ -91,7 +94,7 @@ class TestTheTokenIsTheDoor:
     async def test_a_disabled_provider_is_a_closed_door(
         self, app_client: httpx.AsyncClient, engine: object, scim_token: str
     ) -> None:
-        factory = async_sessionmaker(bind=engine, expire_on_commit=False)  # type: ignore[arg-type]
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[arg-type]
         async with factory() as s:
             row = (
                 await s.execute(
@@ -204,7 +207,7 @@ class TestTheProvisioningRun:
     ) -> None:
         """자기 것만 보면 DB 의 unique 에서 터지고, 그때는 500 이 나간다."""
         email = f"local-{new_id().hex[-8:]}@example.com"
-        factory = async_sessionmaker(bind=engine, expire_on_commit=False)  # type: ignore[arg-type]
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[arg-type]
         async with factory() as s:
             s.add(User(email=email, display_name="사람이 초대함", status="active"))
             await s.commit()
@@ -237,7 +240,7 @@ class TestTheProvisioningRun:
         found = await app_client.delete(f"/scim/v2/Users/{created['id']}", headers=auth(scim_token))
         assert found.status_code == 204
 
-        factory = async_sessionmaker(bind=engine, expire_on_commit=False)  # type: ignore[arg-type]
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[arg-type]
         async with factory() as s:
             row = await s.get(User, created["id"])
             assert row is not None
@@ -297,7 +300,7 @@ class TestOnlyItsOwn:
     @pytest_asyncio.fixture
     async def other_token(self, engine: object) -> str:
         token = new_token(16)
-        factory = async_sessionmaker(bind=engine, expire_on_commit=False)  # type: ignore[arg-type]
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[arg-type]
         async with factory() as s:
             s.add(_provider_row(token, name="Entra"))
             await s.commit()
@@ -340,7 +343,7 @@ class TestOnlyItsOwn:
         self, app_client: httpx.AsyncClient, engine: object, scim_token: str
     ) -> None:
         """IdP 의 디렉터리에서 사라졌다고 관리자 계정이 잠기면 안 된다."""
-        factory = async_sessionmaker(bind=engine, expire_on_commit=False)  # type: ignore[arg-type]
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[arg-type]
         async with factory() as s:
             row = User(
                 email=f"admin-{new_id().hex[-8:]}@example.com",
@@ -379,3 +382,153 @@ class TestBooleansThatArriveAsText:
         )
         assert found.status_code == 200, found.text
         assert found.json()["active"] is False
+
+
+async def _patch(
+    client: httpx.AsyncClient, token: str, path: str, *operations: dict[str, Any]
+) -> httpx.Response:
+    return await client.patch(
+        f"/scim/v2/{path}",
+        json={"schemas": [PATCH_SCHEMA], "Operations": list(operations)},
+        headers=auth(token),
+    )
+
+
+class TestSwitchingSomeoneOff:
+    async def test_the_old_browser_does_not_come_back_with_the_account(
+        self, app_client: httpx.AsyncClient, engine: object, scim_token: str, settings: Settings
+    ) -> None:
+        """정지된 동안은 `is_active` 가 막는다. 문제는 **되살린 뒤**다 — 세션을
+        안 끊으면 옛 브라우저가 재로그인 없이 그대로 이어진다."""
+        from ieum.modules.identity.service import AuthService
+
+        who = await _create_user(app_client, scim_token, user_name="leaver@example.com")
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[arg-type]
+        async with factory() as s:
+            user = await s.get(User, UUID(who["id"]))
+            assert user is not None
+            issued = await AuthService(s, settings).issue_for_sso(
+                user, ip=None, user_agent=None, idp_verified_mfa=False
+            )
+            await s.commit()
+        me = {"Authorization": f"Bearer {issued.access_token}"}
+        assert (await app_client.get("/api/v1/auth/me", headers=me)).status_code == 200
+
+        for active in (False, True):
+            done = await _patch(
+                app_client,
+                scim_token,
+                f"Users/{who['id']}",
+                {"op": "replace", "path": "active", "value": active},
+            )
+            assert done.status_code == 200, done.text
+            assert (await app_client.get("/api/v1/auth/me", headers=me)).status_code == 401
+
+
+class TestItLeavesATrail:
+    async def test_every_change_is_recorded_and_a_repeat_is_not(
+        self, app_client: httpx.AsyncClient, engine: object, scim_token: str
+    ) -> None:
+        """프로비저닝은 아무도 보지 않는 데서 돈다. 기록이 없으면 "이 사람이 왜
+        막혔나" 에 답할 곳이 없다. IdP 는 같은 값을 주기마다 다시 보내므로 바뀐
+        것이 없으면 적지 않는다."""
+        who = await _create_user(app_client, scim_token, user_name="a@example.com")
+        group = (
+            await app_client.post(
+                "/scim/v2/Groups",
+                json={"displayName": "G", "members": [{"value": who["id"]}]},
+                headers=auth(scim_token),
+            )
+        ).json()
+        for _ in range(2):
+            await app_client.put(
+                f"/scim/v2/Users/{who['id']}",
+                json={"userName": "b@example.com", "displayName": "B", "active": False},
+                headers=auth(scim_token),
+            )
+            await app_client.put(
+                f"/scim/v2/Groups/{group['id']}",
+                json={"displayName": "G2", "members": []},
+                headers=auth(scim_token),
+            )
+        await app_client.delete(f"/scim/v2/Groups/{group['id']}", headers=auth(scim_token))
+
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[arg-type]
+        async with factory() as s:
+            rows = (await s.execute(select(AuditLog).order_by(AuditLog.id))).scalars().all()
+        assert sorted(r.action for r in rows) == [
+            "identity.group.created",
+            "identity.group.deleted",
+            "identity.group.member_added",
+            "identity.group.member_removed",
+            "identity.group.updated",
+            "identity.user.provisioned",
+            "identity.user.suspended",
+            "identity.user.updated",
+        ]
+        # 행위자는 사람이 아니라 IdP 다.
+        assert {(r.actor_id, r.audit_metadata["provider"]) for r in rows} == {(None, "Okta")}
+
+
+class TestGroupsAsIdpsSendThem:
+    async def test_the_same_member_twice_is_one_member(
+        self, app_client: httpx.AsyncClient, scim_token: str
+    ) -> None:
+        who = await _create_user(app_client, scim_token, user_name="twice@example.com")
+        group = (
+            await app_client.post(
+                "/scim/v2/Groups", json={"displayName": "G"}, headers=auth(scim_token)
+            )
+        ).json()
+        member = {"value": who["id"]}
+        done = await _patch(
+            app_client,
+            scim_token,
+            f"Groups/{group['id']}",
+            {"op": "add", "path": "members", "value": [member, member]},
+        )
+        assert done.status_code == 200, done.text
+        assert len(done.json()["members"]) == 1
+
+    async def test_a_rename_that_carries_the_resource_id_goes_through(
+        self, app_client: httpx.AsyncClient, scim_token: str
+    ) -> None:
+        group = (
+            await app_client.post(
+                "/scim/v2/Groups", json={"displayName": "Old"}, headers=auth(scim_token)
+            )
+        ).json()
+        renamed = await _patch(
+            app_client,
+            scim_token,
+            f"Groups/{group['id']}",
+            {"op": "replace", "value": {"id": group["id"], "displayName": "New"}},
+        )
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()["displayName"] == "New"
+
+    async def test_deleting_it_takes_its_role_assignments_too(
+        self, app_client: httpx.AsyncClient, engine: object, scim_token: str
+    ) -> None:
+        group = (
+            await app_client.post(
+                "/scim/v2/Groups", json={"displayName": "G"}, headers=auth(scim_token)
+            )
+        ).json()
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[arg-type]
+        async with factory() as s:
+            role = (await s.execute(select(Role).where(Role.scope_kind == "global"))).scalars()
+            s.add(
+                RoleAssignment(
+                    role_id=role.first().id,  # type: ignore[union-attr]
+                    scope_kind="global",
+                    principal_kind="group",
+                    principal_id=UUID(group["id"]),
+                )
+            )
+            await s.commit()
+        gone = await app_client.delete(f"/scim/v2/Groups/{group['id']}", headers=auth(scim_token))
+        assert gone.status_code == 204, gone.text
+        async with factory() as s:
+            left = select(RoleAssignment).where(RoleAssignment.principal_id == UUID(group["id"]))
+            assert (await s.execute(left)).scalars().all() == []

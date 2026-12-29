@@ -93,6 +93,7 @@ class TestInvite:
         user = await UserService(session, settings).invite(
             email="evented@example.com", display_name="E"
         )
+        await session.flush()
         rows = (
             (await session.execute(select(OutboxEvent).where(OutboxEvent.aggregate_id == user.id)))
             .scalars()
@@ -865,6 +866,62 @@ class TestLoginLimitIsNotALockout:
         with pytest.raises(RateLimitedError):
             await auth.login(email=user.email, password=PASSWORD, ip="203.0.113.99")
 
+    async def test_one_account_attacked_from_many_places_is_cut_off_eventually(
+        self, session: AsyncSession, settings: Settings
+    ) -> None:
+        """쌍과 IP 로만 세면 주소를 많이 가진 쪽은 한 사람을 끝없이 두드린다.
+        계정 전체에도 상한이 있되, 남이 쉽게 채우지 못할 만큼 높다."""
+        assert settings.login_account_max_attempts >= settings.login_max_attempts * 10
+        user = await make_user(session, settings)
+        session.add_all(
+            LoginAttempt(email=user.email, ip=f"203.0.113.{i}", succeeded=False)
+            for i in range(settings.login_account_max_attempts)
+        )
+        await session.flush()
+        with pytest.raises(RateLimitedError):
+            await AuthService(session, settings).login(
+                email=user.email, password=PASSWORD, ip="198.51.100.7"
+            )
+
+    @pytest.mark.parametrize("kind", ["login", "mfa"])
+    async def test_the_wait_it_reports_is_the_wait_there_is(
+        self, session: AsyncSession, settings: Settings, kind: str
+    ) -> None:
+        """막힌 시도는 실패로 세지 않으므로 횟수로 지어낸 값은 늘 "2초" 였다.
+        실제로는 가장 오래된 실패가 창을 벗어날 때 풀린다."""
+        user = await make_user(session, settings)
+        ago = timedelta(seconds=100)
+        window = settings.login_attempt_window_seconds
+        if kind == "login":
+            session.add_all(
+                LoginAttempt(
+                    email=user.email, ip="10.0.0.9", succeeded=False, created_at=utcnow() - ago
+                )
+                for _ in range(settings.login_max_attempts)
+            )
+            await session.flush()
+            attempt = AuthService(session, settings).login(
+                email=user.email, password=PASSWORD, ip="10.0.0.9"
+            )
+        else:
+            issued = await AuthService(session, settings).login(email=user.email, password=PASSWORD)
+            session.add_all(
+                AuditLog(
+                    action="auth.mfa.failed",
+                    actor_id=user.id,
+                    target_type="session",
+                    created_at=utcnow() - ago,
+                )
+                for _ in range(settings.mfa_max_attempts)
+            )
+            await session.flush()
+            attempt = MFAService(session, settings).verify(
+                user_id=user.id, session_id=issued.session_id, code="000000"
+            )
+        with pytest.raises(RateLimitedError) as exc:
+            await attempt
+        assert window - 105 <= exc.value.retry_after_seconds <= window - 99
+
 
 class TestReinviteClosesTheOldDoors:
     """다시 초대하면 **그 전에 나간 열쇠가 전부 죽어야 한다.**
@@ -1060,7 +1117,7 @@ class TestRefreshRace:
         from sqlalchemy import delete
         from sqlalchemy.ext.asyncio import async_sessionmaker
 
-        factory = async_sessionmaker(bind=engine, expire_on_commit=False)  # type: ignore[call-overload]
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[call-overload]
         async with factory() as setup:
             user = await make_user(setup, settings)
             issued = await AuthService(setup, settings).login(email=user.email, password=PASSWORD)
@@ -1097,4 +1154,73 @@ class TestRefreshRace:
                 )
                 await cleanup.execute(delete(LoginAttempt).where(LoginAttempt.email == user.email))
                 await cleanup.execute(delete(User).where(User.id == user.id))
+                await cleanup.commit()
+
+
+class TestRevokingWhileATokenRotates:
+    """끊는 순간에 돌고 있던 회전이 **새 세션을 남기면 안 된다.**
+
+    폐기는 `UPDATE … WHERE user_id` 다. 회전이 아직 커밋하지 않은 새 행은 그
+    문장에 안 보여서, "모든 기기에서 로그아웃" 이 204 를 준 뒤에도 토큰을 계속
+    돌리던 쪽(=훔쳐 간 쪽)이 살아남았다. 비밀번호 변경도 같은 길이다.
+    """
+
+    @pytest.mark.parametrize("how", ["all", "password", "suspend", "device", "logout"])
+    async def test_the_new_session_dies_with_the_rest(
+        self, engine: object, settings: Settings, how: str
+    ) -> None:
+        import asyncio
+
+        from sqlalchemy import delete
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[call-overload]
+        async with factory() as setup:
+            user = await make_user(setup, settings)
+            admin = await make_user(setup, settings)
+            issued = await AuthService(setup, settings).login(email=user.email, password=PASSWORD)
+            await setup.commit()
+
+        async def cut(s: AsyncSession) -> None:
+            if how == "all":
+                await AuthService(s, settings).revoke_all_sessions(user_id=user.id)
+            elif how == "password":
+                await UserService(s, settings).change_password(
+                    user_id=user.id, current_password=PASSWORD, new_password=f"{PASSWORD}-2"
+                )
+            elif how == "suspend":
+                await UserService(s, settings).set_status(
+                    actor_id=admin.id, user_id=user.id, suspend=True
+                )
+            elif how == "device":
+                assert await AuthService(s, settings).revoke_session(
+                    session_id=issued.session_id, user_id=user.id, actor_id=user.id
+                )
+            else:
+                await AuthService(s, settings).logout(session_id=issued.session_id)
+            await s.commit()
+
+        try:
+            async with factory() as rotating, factory() as cutting:
+                fresh = await AuthService(rotating, settings).refresh(
+                    refresh_token=issued.refresh_token
+                )
+                await rotating.flush()
+                task = asyncio.create_task(cut(cutting))
+                await asyncio.sleep(0.3)
+                await rotating.commit()
+                await task
+
+            async with factory() as check:
+                survivor = await check.get(UserSession, fresh.session_id)
+                assert survivor is not None and survivor.revoked_at is not None
+        finally:
+            async with factory() as cleanup:
+                await cleanup.execute(delete(AuditLog).where(AuditLog.target_id == user.id))
+                await cleanup.execute(delete(AuditLog).where(AuditLog.actor_id == user.id))
+                await cleanup.execute(
+                    delete(OutboxEvent).where(OutboxEvent.aggregate_id == user.id)
+                )
+                await cleanup.execute(delete(LoginAttempt).where(LoginAttempt.email == user.email))
+                await cleanup.execute(delete(User).where(User.id.in_([user.id, admin.id])))
                 await cleanup.commit()

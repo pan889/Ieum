@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from math import ceil
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import CursorResult, Select, delete, func, or_, select, tuple_, update
+from sqlalchemy import (
+    ColumnElement,
+    CursorResult,
+    Select,
+    delete,
+    func,
+    or_,
+    select,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
 
 from ieum.core.pagination import Page, PageRequest, aware_datetime, cursor_field
 from ieum.core.time import utcnow
@@ -38,6 +51,33 @@ def normalize_email(email: str) -> str:
     return email.strip().lower()
 
 
+def network_of(ip: str) -> str:
+    """로그인 제한이 "한 곳" 으로 셀 단위.
+
+    IPv6 는 **/64 로 묶는다.** 회선 하나가 /64 를 통째로 받으므로, 주소 하나씩
+    세면 한 대가 요청마다 새 주소를 써서 제한을 없는 것으로 만든다.
+    """
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if isinstance(address, ipaddress.IPv4Address):
+        return str(address)
+    if address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    return str(ipaddress.IPv6Network((int(address), 64), strict=False))
+
+
+def _seconds_until_below(
+    nth_newest: datetime | None, *, now: datetime, window_seconds: int
+) -> int | None:
+    """상한 번째로 최근인 실패가 창을 벗어날 때까지. 상한에 못 미쳤으면 None."""
+    if nth_newest is None:
+        return None
+    left = (nth_newest + timedelta(seconds=window_seconds) - now).total_seconds()
+    return max(1, ceil(left))
+
+
 class UserRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._s = session
@@ -53,6 +93,37 @@ class UserRepository:
 
     async def get_by_email(self, email: str) -> User | None:
         stmt = select(User).where(User.email == normalize_email(email))
+        return (await self._s.execute(stmt)).scalar_one_or_none()
+
+    async def lock(self, user_id: UUID) -> User | None:
+        """이 사람의 행을 잠그고 **최신 값으로** 돌려준다.
+
+        세션을 여는 쪽(로그인·회전)과 한꺼번에 끊는 쪽이 이 자물쇠를 함께 쓴다.
+        안 쓰면 폐기 UPDATE 가 아직 커밋되지 않은 새 세션을 못 보고, 끊었다는
+        응답 뒤에 그 세션이 살아남는다. 2FA 확인도 여기서 줄을 선다 — 실패 수를
+        세고 적는 사이에 다른 시도가 끼어들지 못한다.
+
+        `key_share` = `FOR NO KEY UPDATE`. 맨 `FOR UPDATE` 는 이 사람을 가리키는
+        모든 INSERT 의 외래 키 검사까지 멈춰 세우고, 세션 행을 먼저 쥔 요청이
+        감사 로그를 쓰려다 서로 기다린다.
+
+        먼저 flush 하는 이유: `populate_existing` 은 아직 안 나간 변경을 덮는다.
+        """
+        await self._s.flush()
+        return await self._locked(User.id == user_id)
+
+    async def lock_by_email(self, email: str) -> User | None:
+        """`lock` 과 같다. 로그인은 id 를 모르는 채로 시작한다."""
+        await self._s.flush()
+        return await self._locked(User.email == normalize_email(email))
+
+    async def _locked(self, condition: ColumnElement[bool]) -> User | None:
+        stmt = (
+            select(User)
+            .where(condition)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
         return (await self._s.execute(stmt)).scalar_one_or_none()
 
     async def email_exists(self, email: str) -> bool:
@@ -351,6 +422,12 @@ class SessionRepository:
         )
         return (await self._s.execute(stmt)).scalar_one_or_none()
 
+    async def user_id_for_refresh_hash(self, token_hash: str) -> UUID | None:
+        """누구의 토큰인가. 세션 행보다 **사람 행을 먼저** 잠그려고 쓴다 —
+        순서가 뒤집히면 "모든 기기에서 로그아웃" 과 서로 기다린다."""
+        stmt = select(UserSession.user_id).where(UserSession.refresh_token_hash == token_hash)
+        return (await self._s.execute(stmt)).scalar_one_or_none()
+
     async def get_by_access_hash(self, token_hash: str) -> UserSession | None:
         stmt = select(UserSession).where(UserSession.access_token_hash == token_hash)
         return (await self._s.execute(stmt)).scalar_one_or_none()
@@ -380,7 +457,11 @@ class SessionRepository:
         return list((await self._s.execute(stmt)).scalars().all())
 
     async def revoke_family(self, family_id: UUID) -> int:
-        """세션 계열 전체를 폐기한다. 리프레시 토큰 재사용 감지 시 호출된다."""
+        """세션 계열 전체를 폐기한다. 계열 하나가 곧 기기 하나다.
+
+        **부르는 쪽이 `UserRepository.lock` 을 먼저 쥔다.** 안 쥐면 회전 중인
+        새 세션이 안 보여서 빠져나간다.
+        """
         stmt = (
             update(UserSession)
             .where(UserSession.family_id == family_id)
@@ -391,6 +472,9 @@ class SessionRepository:
         return int(result.rowcount or 0)
 
     async def revoke_all_for_user(self, user_id: UUID) -> int:
+        """이 사람의 세션을 전부 끊는다. **부르는 쪽이 잠그지 않아도 된다** —
+        부르는 자리가 여럿이라 하나라도 잊으면 그 문만 새 세션을 놓친다."""
+        await UserRepository(self._s).lock(user_id)
         stmt = (
             update(UserSession)
             .where(UserSession.user_id == user_id)
@@ -505,38 +589,97 @@ class LoginAttemptRepository:
         self._s = session
 
     def record(self, *, email: str, ip: str | None, succeeded: bool) -> LoginAttempt:
-        attempt = LoginAttempt(email=normalize_email(email), ip=ip, succeeded=succeeded)
+        """`ip` 에는 주소가 아니라 **묶음**(`network_of`)을 적는다. 이 표는 세는
+        데만 쓴다 — 정확한 주소는 감사 로그에 남는다."""
+        attempt = LoginAttempt(
+            email=normalize_email(email),
+            ip=None if ip is None else network_of(ip),
+            succeeded=succeeded,
+        )
         self._s.add(attempt)
         return attempt
 
-    async def recent_failures(self, *, email: str, ip: str | None, window_seconds: int) -> int:
-        """슬라이딩 윈도우 안의 실패 횟수. (계정, IP) 쌍과 IP 중 큰 쪽을 쓴다.
+    async def serialize(self, *, email: str, ip: str | None) -> None:
+        """같은 계정·같은 곳의 시도를 커밋까지 한 줄로 세운다.
 
-        **계정만으로 세지 않는다.** 그러면 이메일 주소 하나만 아는 사람이 어디서든
-        열 번 틀려 주는 것으로 본인을 15분씩 계속 막아 둘 수 있다 — 제한이 곧
-        남의 계정을 잠그는 스위치가 된다. 쌍으로 세면 남이 다른 곳에서 틀린
-        횟수는 본인 몫에 들어오지 않는다. 한 곳에서 여러 계정을 찔러 보는 것은
-        IP 기준이 막는다.
+        실패를 세고 나서 적으므로, 줄을 안 세우면 동시에 보낸 만큼 상한을 넘겨
+        비밀번호를 시험해 볼 수 있다. 행이 아니라 권고 잠금인 이유는 **없는
+        계정에도** 똑같이 걸려야 하기 때문이다 — 있는 계정만 줄을 서면 그
+        차이로 가입 여부가 샌다.
+
+        곳 → 계정 순서를 지킨다. 뒤바뀌면 서로 기다린다.
+        """
+        place = "?" if ip is None else network_of(ip)
+        for key in (f"login:ip:{place}", f"login:email:{normalize_email(email)}"):
+            await self._s.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
+
+    async def blocked_for(
+        self,
+        *,
+        email: str,
+        ip: str | None,
+        window_seconds: int,
+        limit: int,
+        account_limit: int,
+    ) -> int | None:
+        """막혀 있으면 **실제로 풀릴 때까지** 남은 초, 아니면 None.
+
+        **계정만으로는 낮게 세지 않는다.** 그러면 이메일 주소 하나만 아는 사람이
+        어디서든 열 번 틀려 주는 것으로 본인을 15분씩 계속 막아 둘 수 있다 —
+        제한이 곧 남의 계정을 잠그는 스위치가 된다. 쌍으로 세면 남이 다른 곳에서
+        틀린 횟수는 본인 몫에 들어오지 않는다. 한 곳에서 여러 계정을 찔러 보는
+        것은 IP 기준이 막는다.
+
+        그래도 계정 전체에 훨씬 높은 상한(`account_limit`)은 둔다. 없으면 주소를
+        많이 가진 쪽이 한 사람을 끝없이 두드린다.
 
         IP 를 모르면(소켓 주소조차 없는 경우) "모르는 곳" 하나로 묶어 센다.
         """
-        since = utcnow() - timedelta(seconds=window_seconds)
-        base = (
-            select(func.count())
-            .select_from(LoginAttempt)
-            .where(LoginAttempt.created_at >= since)
-            .where(LoginAttempt.succeeded.is_(False))
-        )
-        from_here = LoginAttempt.ip.is_(None) if ip is None else LoginAttempt.ip == ip
-        by_pair = (
-            await self._s.execute(
-                base.where(LoginAttempt.email == normalize_email(email)).where(from_here)
+        now = utcnow()
+        failed = LoginAttempt.succeeded.is_(False)
+        same_email = LoginAttempt.email == normalize_email(email)
+        place = None if ip is None else network_of(ip)
+        from_here = LoginAttempt.ip.is_(None) if place is None else LoginAttempt.ip == place
+        rules: list[tuple[ColumnElement[bool], int]] = [
+            (same_email & from_here, limit),
+            (same_email, account_limit),
+        ]
+        if place is not None:
+            rules.append((from_here, limit))
+
+        waits: list[int] = []
+        for condition, maximum in rules:
+            newest = await _nth_newest(
+                self._s,
+                LoginAttempt.created_at,
+                condition & failed,
+                nth=maximum,
+                since=now - timedelta(seconds=window_seconds),
             )
-        ).scalar_one()
-        if ip is None:
-            return int(by_pair)
-        by_ip = (await self._s.execute(base.where(from_here))).scalar_one()
-        return int(max(by_pair, by_ip))
+            wait = _seconds_until_below(newest, now=now, window_seconds=window_seconds)
+            if wait is not None:
+                waits.append(wait)
+        return max(waits, default=None)
+
+
+async def _nth_newest(
+    session: AsyncSession,
+    column: InstrumentedAttribute[datetime],
+    condition: ColumnElement[bool],
+    *,
+    nth: int,
+    since: datetime,
+) -> datetime | None:
+    """조건에 맞는 것 중 `nth` 번째로 최근인 시각. 그만큼 없으면 None."""
+    stmt = (
+        select(column)
+        .where(condition)
+        .where(column >= since)
+        .order_by(column.desc())
+        .offset(nth - 1)
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
 
 
 @dataclass(frozen=True, slots=True)
@@ -558,20 +701,25 @@ class AuditRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._s = session
 
-    async def count_recent(self, *, action: str, actor_id: UUID, window_seconds: int) -> int:
-        """이 사람이 창 안에서 남긴 그 행동의 수. 2FA 실패 제한이 쓴다.
+    async def blocked_for(
+        self, *, action: str, target_type: str, actor_id: UUID, window_seconds: int, limit: int
+    ) -> int | None:
+        """이 사람이 창 안에서 그 행동을 `limit` 번 넘게 했으면 풀릴 때까지 남은
+        초, 아니면 None. 2FA 실패 제한이 쓴다.
 
         `ix_audit_log_actor_id_created_at` 를 그대로 탄다.
         """
-        since = utcnow() - timedelta(seconds=window_seconds)
-        stmt = (
-            select(func.count())
-            .select_from(AuditLog)
-            .where(AuditLog.actor_id == actor_id)
-            .where(AuditLog.created_at >= since)
-            .where(AuditLog.action == action)
+        now = utcnow()
+        newest = await _nth_newest(
+            self._s,
+            AuditLog.created_at,
+            (AuditLog.actor_id == actor_id)
+            & (AuditLog.action == action)
+            & (AuditLog.target_type == target_type),
+            nth=limit,
+            since=now - timedelta(seconds=window_seconds),
         )
-        return int((await self._s.execute(stmt)).scalar_one())
+        return _seconds_until_below(newest, now=now, window_seconds=window_seconds)
 
     async def list(self, filters: AuditFilter, request: PageRequest) -> Page[AuditLog]:
         """최신순. 감사 로그는 늘 "방금 무슨 일이 있었나" 부터 본다."""

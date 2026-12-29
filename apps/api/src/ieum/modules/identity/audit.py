@@ -46,6 +46,10 @@ USER_PASSWORD_CHANGED = "identity.user.password_changed"  # noqa: S105 - 행동 
 USER_SUSPENDED = "identity.user.suspended"
 USER_REACTIVATED = "identity.user.reactivated"
 USER_MFA_REQUIRED_CHANGED = "identity.user.mfa_required_changed"
+#: SCIM 이 밀어 넣거나 고친 계정. 행위자는 사람이 아니라 IdP 라 `actor_id` 가 비고,
+#: 어느 IdP 인지는 메타데이터에 남는다.
+USER_PROVISIONED = "identity.user.provisioned"
+USER_UPDATED = "identity.user.updated"
 
 # ── 그룹 ────────────────────────────────────────────────────────
 GROUP_CREATED = "identity.group.created"
@@ -65,6 +69,13 @@ IDP_UPDATED = "identity.idp.updated"
 
 # ── 보안 정책 ───────────────────────────────────────────────────
 SECURITY_MFA_POLICY_CHANGED = "org.security.mfa_policy_changed"
+
+# ── 역할 ────────────────────────────────────────────────────────
+ROLE_CREATED = "org.role.created"
+ROLE_UPDATED = "org.role.updated"
+ROLE_DELETED = "org.role.deleted"
+ROLE_ASSIGNED = "org.role.assigned"
+ROLE_REVOKED = "org.role.revoked"
 
 # ── 토큰 ────────────────────────────────────────────────────────
 TOKEN_ISSUED = "identity.token.issued"  # noqa: S105 - 행동 이름이다
@@ -93,6 +104,8 @@ ACTIONS = (
     USER_SUSPENDED,
     USER_REACTIVATED,
     USER_MFA_REQUIRED_CHANGED,
+    USER_PROVISIONED,
+    USER_UPDATED,
     GROUP_CREATED,
     GROUP_UPDATED,
     GROUP_DELETED,
@@ -104,6 +117,11 @@ ACTIONS = (
     IDP_CREATED,
     IDP_UPDATED,
     SECURITY_MFA_POLICY_CHANGED,
+    ROLE_CREATED,
+    ROLE_UPDATED,
+    ROLE_DELETED,
+    ROLE_ASSIGNED,
+    ROLE_REVOKED,
     TOKEN_ISSUED,
     TOKEN_REVOKED,
 )
@@ -214,6 +232,11 @@ __all__ = [
     "MFA_REMOVED",
     "MFA_VERIFIED",
     "REFRESH_REUSE_DETECTED",
+    "ROLE_ASSIGNED",
+    "ROLE_CREATED",
+    "ROLE_DELETED",
+    "ROLE_REVOKED",
+    "ROLE_UPDATED",
     "SECURITY_MFA_POLICY_CHANGED",
     "SESSION_REVOKED",
     "SESSION_REVOKED_ALL",
@@ -227,8 +250,10 @@ __all__ = [
     "USER_LOCALE_CHANGED",
     "USER_MFA_REQUIRED_CHANGED",
     "USER_PASSWORD_CHANGED",
+    "USER_PROVISIONED",
     "USER_REACTIVATED",
     "USER_REINVITED",
     "USER_SUSPENDED",
+    "USER_UPDATED",
     "stream_csv",
 ]

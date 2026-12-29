@@ -99,10 +99,14 @@ async def session(engine: object) -> AsyncIterator[AsyncSession]:
     """테스트마다 롤백되는 세션.
 
     바깥 트랜잭션 안에서 돌리고 끝나면 롤백하므로 테스트 간 데이터가 새지 않는다.
+
+    **`autoflush=False` 는 운영(`db/session.py`)과 같은 값이다.** 기본값(True)으로
+    두면 조회 직전에 밀린 쓰기가 저절로 나가서, 운영에서만 유일 제약에 걸려
+    500 이 되는 코드를 테스트가 전부 통과시킨다. 실제로 그랬다.
     """
     conn = await engine.connect()  # type: ignore[attr-defined]
     trans = await conn.begin()
-    factory = async_sessionmaker(bind=conn, expire_on_commit=False)
+    factory = async_sessionmaker(bind=conn, expire_on_commit=False, autoflush=False)
     async with factory() as s:
         yield s
     await trans.rollback()
@@ -129,7 +133,8 @@ async def app_client(
     from ieum.main import create_app
     from ieum.seed import seed
 
-    factory = async_sessionmaker(bind=engine, expire_on_commit=False)  # type: ignore[arg-type]
+    # 운영과 같은 옵션이다(`session` 픽스처 참조).
+    factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)  # type: ignore[arg-type]
 
     async with factory() as s:
         await _truncate_all(s)

@@ -105,6 +105,7 @@ class TestMembers:
         person = await _person(session)
 
         await service.add_member(actor, group.id, person.id)
+        await session.flush()
         assert [u.id for u in await service.members(actor, group.id)] == [person.id]
 
         # 두 번 넣어도 한 명이다. 유일 제약에 부딪혀 500 이 나면 안 된다.
@@ -177,6 +178,23 @@ class TestIdpManagedGroups:
 
         with pytest.raises(ConflictError):
             await service.remove_member(actor, group.id, person.id)
+
+    async def test_a_group_pushed_by_scim_is_just_as_managed(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        """손으로 넣은 사람은 IdP 가 모르는 사람이라 IdP 쪽에서 뺄 수도 없다."""
+        service = GroupService(session, permissions)
+        actor = actor_for(await _admin(session))
+        group = UserGroup(name="provisioned", source="scim")
+        session.add(group)
+        await session.flush()
+        person = await _person(session)
+
+        with pytest.raises(ConflictError) as added:
+            await service.add_member(actor, group.id, person.id)
+        with pytest.raises(ConflictError) as renamed:
+            await service.update(actor, group.id, name="mine", description=None)
+        assert added.value.code == renamed.value.code == "identity.group_is_managed"
 
     async def test_renaming_is_refused(
         self, session: AsyncSession, permissions: PermissionService
@@ -258,6 +276,7 @@ class TestDeleteTakesTheRoleAssignmentsWithIt:
         group = await service.create(actor, name="Platform", description=None)
         person = await _person(session)
         await service.add_member(actor, group.id, person.id)
+        await session.flush()
 
         await service.delete(actor, group.id)
         await session.flush()

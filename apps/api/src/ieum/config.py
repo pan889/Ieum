@@ -147,6 +147,10 @@ class Settings(BaseSettings):
     password_min_length: int = 12
     login_max_attempts: int = 10
     login_attempt_window_seconds: int = 900
+    #: 한 계정의 실패 상한(어디서 왔든 합쳐서, 위 창 안에서). 주소를 바꿔 가며
+    #: 한 사람을 노리는 것을 막는다. `login_max_attempts` 보다 훨씬 높아야 한다 —
+    #: 낮으면 이메일만 아는 남이 본인을 막는 스위치가 된다.
+    login_account_max_attempts: int = 200
     #: 2FA 코드 실패 상한(사용자당, 위 창 안에서). 비밀번호보다 낮게 둔다 —
     #: 6자리 TOTP 는 ±1 스텝까지 세 개가 동시에 맞아서, 비밀번호 상한(10)을
     #: 그대로 쓰면 하루 수백 번을 찍어 볼 수 있다.
