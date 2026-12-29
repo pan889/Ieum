@@ -43,7 +43,10 @@ HOUR = 3600
 
 #: 항상 열려 있는 달력. 클럭의 **배선**을 보는 시험이므로 업무 시간 계산을
 #: 끼워 넣지 않는다 — 그건 `test_desk_calendar.py` 가 이미 26개로 본다.
-ALWAYS_OPEN = {str(day): [["00:00", "23:59"]] for day in range(7)}
+#:
+#: **`24:00` 이다.** `23:59` 로 적으면 자정마다 1분이 비어, 목표가 자정을 넘는
+#: 시각에 돌린 시험만 60초 어긋난다 — 저녁마다 CI 가 붉어졌다.
+ALWAYS_OPEN = {str(day): [["00:00", "24:00"]] for day in range(7)}
 
 
 @pytest.fixture
@@ -546,11 +549,7 @@ class TestPausing:
 
         await desk_clock.on_transition(session, issue.id, to_state_category="in_progress")
         assert row.paused_at is None
-        # 아래 60초는 달력 탓이다: `ALWAYS_OPEN` 이 하루를 `00:00~23:59` 로
-        # 적어서 **자정마다 1분이 빈다.** 두 시간 창이 자정을 넘는지는 시험이
-        # 도는 시각에 달렸으므로 그 한 칸만 봐준다. 그래도 "멈춤을 안 셌다"
-        # (0초)나 "엉뚱한 만큼 셌다" 는 여기서 걸린다.
-        assert 2 * HOUR - 70 <= row.paused_seconds <= 2 * HOUR + 2, row.paused_seconds
+        assert 2 * HOUR <= row.paused_seconds <= 2 * HOUR + 2, row.paused_seconds
         # 목표가 그만큼 밀려야 한다. 안 밀리면 고객을 기다린 시간이 그대로
         # 깎이고, 답하자마자 위반인 티켓이 나온다.
         moved = (row.target_at - target_before).total_seconds()

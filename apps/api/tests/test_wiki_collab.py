@@ -18,6 +18,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 from uuid import UUID
 
@@ -204,9 +206,10 @@ class TestTheRoom:
 
             await left.handle(a.client, _typed("왼쪽"))
             await right.handle(b.client, _typed("오른쪽"))
-            await asyncio.sleep(0.5)
 
-            assert left.body() == right.body(), "두 방이 갈라졌다"
+            assert await _until(lambda: left.body() == right.body() and "오른쪽" in left.body()), (
+                "두 방이 갈라졌다"
+            )
             # 둘 다 보존됐다 — 순서는 CRDT 가 정한다.
             assert "왼쪽" in left.body() and "오른쪽" in left.body()
         finally:
@@ -295,18 +298,50 @@ class TestTheRoom:
             late = collab.Room(page.id, state, redis)
             await late.start(_noop_save)
             try:
-                await asyncio.sleep(0.8)
-                assert "먼저 친 글" in late.body(), "늦게 생긴 방이 낡은 본문을 들고 있다"
+                assert await _until(lambda: "먼저 친 글" in late.body()), (
+                    "늦게 생긴 방이 낡은 본문을 들고 있다"
+                )
                 # 그 다음부터는 양쪽이 이어진다.
                 b = Listener((await _user(session)).id)
                 await late.join(b.client)
                 await late.handle(b.client, _typed("나중에 친 글"))
-                await asyncio.sleep(0.5)
-                assert "나중에 친 글" in first.body()
+                assert await _until(lambda: "나중에 친 글" in first.body())
             finally:
                 await late.stop()
         finally:
             await first.stop()
+
+    @pytest.mark.parametrize("slow", ["first", "late"])
+    async def test_a_slow_subscription_does_not_lose_the_document(
+        self, session: AsyncSession, redis: Redis, slow: str
+    ) -> None:
+        """**구독이 늦게 걸려도 문서는 만난다** — 어느 쪽이 늦든.
+
+        `subscribe()` 는 명령을 보내고 바로 돌아온다. 걸렸다는 답을 안 기다리고
+        문서를 물으면 자기 답을 놓치고, 먼저 있던 방의 구독이 늦으면 늦은 방의
+        물음을 아무도 못 듣는다. 느린 기계에서만 나는 일이라 시계에 맡기지 않고
+        구독 명령만 늦게 닿는 Redis 를 물려 만든다.
+        """
+        page = await _page(session, "")
+        state = await collab.load_or_seed(session, page.id)
+        async with _slow_to_subscribe(0.7) as sluggish:
+            first = collab.Room(page.id, state, sluggish if slow == "first" else redis)
+            late = collab.Room(page.id, state, sluggish if slow == "late" else redis)
+            try:
+                await first.start(_noop_save)
+                await asyncio.sleep(0.2)
+                a = Listener((await _user(session)).id)
+                await first.join(a.client)
+                await first.handle(a.client, _typed("먼저 친 글"))
+                await asyncio.sleep(0.1)
+
+                await late.start(_noop_save)
+                assert await _until(lambda: "먼저 친 글" in late.body()), (
+                    "늦게 걸린 구독 때문에 낡은 본문을 들고 있다"
+                )
+            finally:
+                await first.stop()
+                await late.stop()
 
     async def test_presence_reaches_the_other_person(
         self, session: AsyncSession, redis: Redis
@@ -464,6 +499,45 @@ class TestBackPressure:
 
 async def _noop_save(merge: collab.Merge, who: UUID | None) -> None:
     return None
+
+
+async def _until(condition: Callable[[], bool], *, within: float = 5.0) -> bool:
+    """그렇게 될 때까지 본다. 고정된 시간만 재우면 느린 기계에서 뜻이 바뀐다."""
+    deadline = asyncio.get_running_loop().time() + within
+    while not condition():
+        if asyncio.get_running_loop().time() > deadline:
+            return False
+        await asyncio.sleep(0.02)
+    return True
+
+
+@contextlib.asynccontextmanager
+async def _slow_to_subscribe(delay: float) -> AsyncIterator[Redis]:
+    """진짜 Redis 앞에 서서 **구독 명령만** 늦게 넘기는 중계."""
+
+    async def relay(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, wait: bool
+    ) -> None:
+        with contextlib.suppress(OSError):
+            while chunk := await reader.read(65536):
+                if wait and b"SUBSCRIBE" in chunk:
+                    await asyncio.sleep(delay)
+                writer.write(chunk)
+                await writer.drain()
+        writer.close()
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        there, back = await asyncio.open_connection("127.0.0.1", 6379)
+        await asyncio.gather(relay(reader, back, wait=True), relay(there, writer, wait=False))
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client: Redis = redis_from_url(f"redis://127.0.0.1:{port}/0")  # type: ignore[no-untyped-call]
+    try:
+        yield client
+    finally:
+        await client.aclose()
+        server.close()
 
 
 class TestSplice:
