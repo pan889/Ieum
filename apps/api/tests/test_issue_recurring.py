@@ -270,6 +270,7 @@ class TestRunning:
         await session.flush()
 
         assert await run_due(session, permissions) == 1
+        await session.flush()
         assert await run_due(session, permissions) == 0
         assert await _count_issues(session, project) == 1
 
@@ -294,6 +295,7 @@ class TestRunning:
         await session.flush()
 
         assert await run_due(session, permissions) == 1
+        await session.flush()
         assert await run_due(session, permissions) == 0
         assert await _count_issues(session, project) == 1
         assert row.next_run_at > utcnow()
@@ -582,3 +584,48 @@ class TestDeleting:
         assert await _count_issues(session, project) == 1
         left = await session.scalar(select(func.count()).select_from(RecurringIssue))
         assert left == 0
+
+
+class TestWhoMayPointItAtSomeone:
+    async def test_an_editor_without_assign_cannot_change_the_assignee(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        actor: Actor,
+        project: Project,
+        issue_type: IssueType,
+    ) -> None:
+        """이슈는 **만든 사람의** 권한으로 생긴다. 고치는 사람을 안 보면 배정할
+        수 없는 사람이 관리자의 스케줄을 고쳐 배정한다."""
+        service = RecurringIssueService(session, permissions)
+        row = await service.create(actor, _payload(project, issue_type))
+
+        editor = User(email=f"e-{new_id()}@example.com", display_name="편집자", status="active")
+        session.add(editor)
+        await session.flush()
+        repo = RoleRepository(session)
+        role = Role(name=f"r-{secrets.token_hex(4)}", scope_kind="project")
+        repo.add(role)
+        await session.flush()
+        for permission in perms.project_scoped():
+            if permission != perms.ISSUE_ASSIGN:
+                repo.grant(role.id, permission)
+        repo.assign(
+            role_id=role.id,
+            scope=Scope.project(project.id),
+            principal_kind="user",
+            principal_id=editor.id,
+        )
+        await session.flush()
+        limited = Actor(user_id=editor.id, email=editor.email, is_active=True)
+
+        with pytest.raises(PermissionDeniedError):
+            await service.update(
+                limited,
+                row.id,
+                payload=_payload(project, issue_type, name=row.name, assignee_id=editor.id),
+            )
+        # 배정을 안 건드리는 편집은 된다.
+        await service.update(
+            limited, row.id, payload=_payload(project, issue_type, name=row.name, summary="새 제목")
+        )

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import AsyncIterator
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -32,6 +32,7 @@ from ieum.core.pagination import PageRequest
 from ieum.core.permissions import PermissionService, Scope
 from ieum.core.time import utcnow
 from ieum.modules.identity.models import User
+from ieum.modules.issues import contracts as issues
 from ieum.modules.issues import permissions as perms
 from ieum.modules.issues.iql import errors as iql_errors
 from ieum.modules.issues.models import (
@@ -515,3 +516,107 @@ class TestSuggestion:
         """흔한 것부터 보여야 한다. 목록 맨 위가 `WAS` 면 `=` 를 찾게 된다."""
         labels = self._operators("status ")
         assert labels.index("=") < labels.index("WAS")
+
+
+class TestTheValueBackThen:
+    async def test_an_empty_past_is_not_the_present(
+        self, session: AsyncSession, permissions: PermissionService, world: dict[str, Any]
+    ) -> None:
+        """**어제까지 미배정이던 이슈의 지난달 담당자가 지금 담당자로 나왔다.**
+        `from` 이 비어 있는 것과 변경이 없는 것을 갈라야 한다."""
+        issue = await make(session, permissions, world, "어제 받은 것")
+        row = await session.get(Issue, issue)
+        assert row is not None
+        row.created_at = utcnow() - timedelta(days=100)
+        row.assignee_id = world["user"].id
+        await record(
+            session,
+            issue,
+            [{"field": "assignee_id", "from": None, "to": str(world["user"].id)}],
+            when=utcnow() - timedelta(days=1),
+        )
+        start = (utcnow() - timedelta(days=60)).date().isoformat()
+        end = (utcnow() - timedelta(days=30)).date().isoformat()
+        window = f"DURING ({start}, {end})"
+        assert await found(session, permissions, world, f"assignee WAS currentUser() {window}") == (
+            set()
+        )
+        assert await found(session, permissions, world, "assignee WAS currentUser()") == {
+            "어제 받은 것"
+        }
+
+    async def test_before_looks_at_the_first_value_too(
+        self, session: AsyncSession, permissions: PermissionService, world: dict[str, Any]
+    ) -> None:
+        """`BEFORE` 에는 시작이 없다. 그 전에 바뀐 적이 없어도 처음 값은 있었다."""
+        issue = await make(session, permissions, world, "오래 열려 있던 것")
+        row = await session.get(Issue, issue)
+        assert row is not None
+        row.created_at = utcnow() - timedelta(days=100)
+        await session.flush()
+        # 오늘 옮겼다. 지금 값은 Open 이 아니지만 그때는 Open 이었다.
+        await move_state(session, issue, world, "In Progress")
+        cut = (utcnow() - timedelta(days=30)).date().isoformat()
+        assert await found(session, permissions, world, f'status WAS "Open" BEFORE {cut}') == {
+            "오래 열려 있던 것"
+        }
+
+    async def test_an_issue_born_after_the_window_was_nothing_in_it(
+        self, session: AsyncSession, permissions: PermissionService, world: dict[str, Any]
+    ) -> None:
+        await make(session, permissions, world, "오늘 태어난 것")
+        cut = (utcnow() - timedelta(days=30)).date().isoformat()
+        start = (utcnow() - timedelta(days=60)).date().isoformat()
+        for window in (f"BEFORE {cut}", f"DURING ({start}, {cut})"):
+            assert await found(session, permissions, world, f'status WAS "Open" {window}') == set()
+
+    async def test_during_includes_its_last_day(
+        self, session: AsyncSession, permissions: PermissionService, world: dict[str, Any]
+    ) -> None:
+        issue = await make(session, permissions, world, "마지막 날에 바뀐 것")
+        day = datetime(2026, 3, 31, 15, tzinfo=UTC)
+        await record(
+            session,
+            issue,
+            [{"field": "priority", "from": "3", "to": "1"}],
+            when=day,
+        )
+        during = "priority CHANGED DURING (2026-03-01, 2026-03-31)"
+        assert await found(session, permissions, world, during) == {"마지막 날에 바뀐 것"}
+        assert await found(session, permissions, world, "priority CHANGED BEFORE 2026-03-31") == (
+            set()
+        )
+
+    async def test_a_whole_number_written_with_a_point_still_matches(
+        self, session: AsyncSession, permissions: PermissionService, world: dict[str, Any]
+    ) -> None:
+        issue = await make(session, permissions, world, "올라간 것")
+        await record(session, issue, [{"field": "priority", "from": "3", "to": "1"}])
+        assert await found(session, permissions, world, "priority CHANGED TO 1.0") == {"올라간 것"}
+
+
+class TestAutomaticAssignmentIsHistoryToo:
+    async def test_it_is_written_like_a_persons(
+        self, session: AsyncSession, permissions: PermissionService, world: dict[str, Any]
+    ) -> None:
+        """자동화의 배정만 `assignee` 로 적혀, 담당자 이력 질의에 하나도 안 나왔다."""
+        issue = await make(session, permissions, world, "규칙이 배정한 것")
+        assert await issues.assign_issue(session, issue, to=world["user"].id)
+        entry = (
+            await session.execute(select(IssueHistory).where(IssueHistory.issue_id == issue))
+        ).scalar_one()
+        assert entry.changes == [
+            {"field": "assignee_id", "from": None, "to": str(world["user"].id)}
+        ]
+        assert await found(session, permissions, world, "assignee CHANGED") == {"규칙이 배정한 것"}
+
+    async def test_rows_written_the_old_way_are_still_found(
+        self, session: AsyncSession, permissions: PermissionService, world: dict[str, Any]
+    ) -> None:
+        issue = await make(session, permissions, world, "예전에 배정한 것")
+        await record(
+            session, issue, [{"field": "assignee", "from": "", "to": str(world["user"].id)}]
+        )
+        assert await found(session, permissions, world, "assignee CHANGED TO currentUser()") == {
+            "예전에 배정한 것"
+        }

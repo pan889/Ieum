@@ -61,13 +61,19 @@ special characters.
 | Sprints | `sprint` `sprintState` (`future`/`active`/`closed`) |
 | Custom | `cf["field_key"]` |
 
+Write `key` and `parent` the way you see them, like `ENG-12`. Issues in the trash
+appear only when you mention `archived` (`archived = true`). `!=`, `NOT IN`, and `!~`
+**include issues where the field is empty** — `assignee != currentUser()` returns
+unassigned issues too. Add `AND assignee IS NOT EMPTY` to leave them out.
+
 ### Functions
 
 `currentUser()` · `now()` · `startOfDay(±n)` · `endOfDay(±n)` ·
 `startOfWeek(±n)` · `endOfWeek(±n)` · `startOfMonth(±n)` · `endOfMonth(±n)`
 
 `endOfWeek(-1)` is the end of last week. If you don't type dates in by hand, a saved
-filter stays correct as time goes on.
+filter stays correct as time goes on. Days begin and end in the time zone
+stored on your account, which is UTC unless it was set when the account was created.
 
 ### Searching history
 
@@ -81,7 +87,8 @@ These are "was in this status at some point this month", "had its status
 changed in the last 7 days", and "was handed to me in the last 7 days". Add
 `FROM value` and/or `TO value` to `CHANGED` to narrow down where it changed
 from and to, and give the time window as `DURING (start, end)`, `AFTER`, or
-`BEFORE` with a date or a date function. History can be queried on `status`,
+`BEFORE` with a date or a date function. `DURING` includes the whole of its last day;
+`BEFORE` stops when the day you give begins. History can be queried on `status`,
 `assignee`, `reporter`, and `priority` only — fields whose history doesn't keep
 a name would otherwise quietly match nothing instead of raising an error.
 

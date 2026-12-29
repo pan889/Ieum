@@ -35,6 +35,12 @@ class HistorySpec:
     stored_as: str
     #: 사람이 읽는 이름. 오류 메시지에 쓴다.
     label: str
+    #: 예전에 다르게 적힌 이름. **이미 쌓인 줄도 답에 들어와야 한다.**
+    legacy: tuple[str, ...] = ()
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return (self.stored_as, *self.legacy)
 
 
 #: 이력 연산자를 쓸 수 있는 필드.
@@ -46,7 +52,8 @@ HISTORY_FIELDS: dict[str, HistorySpec] = {
     # 워크플로우 전이가 상태 **이름**을 적는다 (`service.transition`).
     "status": HistorySpec(stored_as="status", label="상태"),
     # 필드 수정이 컬럼 이름 그대로 적고, 값은 UUID 문자열이다.
-    "assignee": HistorySpec(stored_as="assignee_id", label="담당자"),
+    # 자동화의 배정은 한동안 `assignee` 로 적혔다(`contracts.assign_issue`).
+    "assignee": HistorySpec(stored_as="assignee_id", label="담당자", legacy=("assignee",)),
     "reporter": HistorySpec(stored_as="reporter_id", label="보고자"),
     "priority": HistorySpec(stored_as="priority", label="우선순위"),
 }

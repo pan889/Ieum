@@ -70,6 +70,8 @@ class IssueTransitioned(DomainEvent):
     to_state_category: str
     assignee_id: UUID | None = None
     reporter_id: UUID | None = None
+    #: 옮겨 간 상태. 워커가 밀리면 이슈의 **지금** 상태는 이미 다른 곳이다.
+    to_state_id: UUID | None = None
 
 
 @events.register_event

@@ -28,6 +28,7 @@ from ieum.modules.issues.boards import (
     BoardService,
     ColumnResult,
 )
+from ieum.modules.issues.iql.errors import IQLError
 from ieum.modules.issues.models import (
     IssueType,
     Workflow,
@@ -736,3 +737,72 @@ class TestUpdate:
         await session.flush()
         with pytest.raises(NotFoundError):
             await service.get(actor, board.id)
+
+
+class TestAColumnThatCannotOpen:
+    """컬럼 하나가 틀리면 **보드 전체가** 안 열린다. 저장할 때 거절해야 한다."""
+
+    @pytest.mark.parametrize(
+        "iql", ["statusCategory = todo ORDER BY priority", "nofield = 1", 'project = "NOPE"']
+    )
+    async def test_it_is_refused_when_saved(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        user: User,
+        project: Project,
+        iql: str,
+    ) -> None:
+        actor = await full_access(session, user, project)
+        service = BoardService(session, permissions)
+        with pytest.raises(IQLError):
+            await service.create(
+                actor, project_id=project.id, name="b", columns=[{"name": "x", "iql": iql}]
+            )
+        with pytest.raises(IQLError):
+            await service.create(
+                actor,
+                project_id=project.id,
+                name="b",
+                columns=[{"name": "x", "iql": "statusCategory = todo"}],
+                base_iql=iql,
+            )
+
+    async def test_pieces_that_are_too_long_together_are_refused(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        user: User,
+        project: Project,
+    ) -> None:
+        """조각은 저마다 상한 안이다. 합쳐서 여는 질의가 넘는다."""
+        actor = await full_access(session, user, project)
+        service = BoardService(session, permissions)
+        long = f'summary ~ "{"가" * 2500}"'
+        columns = [{"name": "x", "iql": long}]
+        with pytest.raises(IQLError):
+            await service.create(
+                actor, project_id=project.id, name="b", columns=columns, base_iql=long
+            )
+        board = await service.create(actor, project_id=project.id, name="b", columns=columns)
+        with pytest.raises(IQLError):
+            await service.update(actor, board.id, base_iql=long)
+
+    async def test_a_blank_base_condition_is_no_condition(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        user: User,
+        project: Project,
+    ) -> None:
+        """공백만 저장되면 열 때 `()` 가 되어 문법 오류다."""
+        actor = await full_access(session, user, project)
+        service = BoardService(session, permissions)
+        board = await service.create(
+            actor,
+            project_id=project.id,
+            name="b",
+            columns=[{"name": "x", "iql": "statusCategory = todo"}],
+            base_iql="   ",
+        )
+        assert board.base_iql is None

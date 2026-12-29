@@ -22,6 +22,7 @@ from ieum.modules.issues import permissions as perms
 from ieum.modules.issues.models import STATE_CATEGORIES as _STATE_CATEGORIES
 from ieum.modules.issues.models import Issue
 from ieum.modules.issues.repository import IssueRepository, WorkflowRepository
+from ieum.modules.issues.visibility import visible_issues
 from ieum.modules.org import contracts as org
 
 if TYPE_CHECKING:
@@ -109,7 +110,7 @@ async def get_issue_by_key(session: AsyncSession, key: str) -> IssueRef | None:
     저장을 막을 일이 아니다.
     """
     project_key, _, number = key.rpartition("-")
-    if not project_key or not number.isdigit():
+    if not project_key or not (number.isascii() and number.isdigit()):
         return None
     project = await org.get_project_by_key(session, project_key.upper())
     if project is None:
@@ -235,6 +236,7 @@ async def create_ticket(
     description: str | None,
     custom_fields: dict[str, Any],
     anonymous: bool = False,
+    require_fields: bool = True,
 ) -> TicketIssue:
     """**권한 검사 없이** 이슈를 만든다. 포털 제출 전용이다.
 
@@ -244,6 +246,9 @@ async def create_ticket(
     `anonymous` 면 신고자를 남기지 않는다(게스트 요청). 주소는 `desk` 의
     `ticket_ext.guest_email` 이 갖는다 — 검증되지 않은 값이므로 이슈의
     신고자 자리에 올려 놓지 않는다.
+
+    `require_fields=False` 는 필수 커스텀 필드가 비어도 만든다. 폼이 없는
+    통로(메일)가 쓴다 — 보낸 사람에게는 그 칸을 채울 방법이 없다.
     """
     from ieum.modules.issues.service import IssueService, NewIssue
 
@@ -258,6 +263,7 @@ async def create_ticket(
             custom_fields=custom_fields,
         ),
         anonymous=anonymous,
+        require_fields=require_fields,
     )
     return _ticket(view)
 
@@ -568,9 +574,13 @@ def window_issue_ids(
     project_id: UUID,
     starts_at: datetime,
     ends_at: datetime,
+    principal_ids: frozenset[UUID],
     extra_where: Any = None,
 ) -> Any:
     """창 안에 **만들어진** 이슈 id 의 서브질의.
+
+    `principal_ids` 는 보는 사람이다. 못 보는 이슈는 숫자에도 안 넣는다 —
+    합이 하나 다르면 숨긴 이슈가 있다는 사실이 샌다.
 
     다른 모듈이 자기 테이블(`sla_clock` 등)을 이 창으로 좁힐 때 쓴다. 컬럼을
     여럿 내주는 대신 서브질의 하나를 내주는 이유: 컬럼 다섯 개를 넘기면 사실상
@@ -581,6 +591,7 @@ def window_issue_ids(
         Issue.created_at >= starts_at,
         Issue.created_at <= ends_at,
         Issue.archived_at.is_(None),
+        visible_issues(principal_ids),
     )
     if extra_where is not None:
         stmt = stmt.where(extra_where)
@@ -593,9 +604,12 @@ async def window_agent_facts(
     project_id: UUID,
     starts_at: datetime,
     ends_at: datetime,
+    principal_ids: frozenset[UUID],
     extra_where: Any = None,
 ) -> list[WindowAgentFact]:
     """창 안 이슈를 담당자별로 센다. **담당자 없음도 한 줄이다.**
+
+    `window_issue_ids` 와 **같은 이슈를** 세야 한다 — 두 값이 한 화면에 선다.
 
     `extra_where` 는 부르는 쪽의 조건이다 — 데스크가 "티켓인 이슈만" 을
     여기로 넘긴다(큐가 `run_iql` 에 넘기는 것과 같은 방식).
@@ -613,6 +627,7 @@ async def window_agent_facts(
             Issue.created_at >= starts_at,
             Issue.created_at <= ends_at,
             Issue.archived_at.is_(None),
+            visible_issues(principal_ids),
         )
         .group_by(Issue.assignee_id)
         .order_by(func.count(Issue.id).desc(), Issue.assignee_id)
@@ -696,6 +711,8 @@ async def get_project_states(session: AsyncSession, project_id: UUID) -> list[St
 async def raise_priority(session: AsyncSession, issue_id: UUID, *, to: int) -> int | None:
     """우선순위를 올린다. 올렸으면 새 값을, 안 올렸으면 `None`.
 
+    **1 이 가장 높고 5 가 가장 낮다.** 올린다는 것은 숫자를 줄이는 것이다.
+
     **내리지 않는다.** SLA 에스컬레이션(desk C5)이 부르는데, 이미 사람이 더
     높게 올려 둔 티켓을 규칙이 끌어내리면 그 사람의 판단이 조용히 뒤집힌다.
     규칙은 "적어도 이만큼" 을 뜻한다.
@@ -705,8 +722,8 @@ async def raise_priority(session: AsyncSession, issue_id: UUID, *, to: int) -> i
     """
     from ieum.modules.issues.repository import HistoryRepository
 
-    issue = await session.get(Issue, issue_id)
-    if issue is None or issue.priority >= to:
+    issue = await IssueRepository(session).lock(issue_id)
+    if issue is None or issue.priority <= to:
         return None
     HistoryRepository(session).record(
         issue_id=issue_id,
@@ -730,13 +747,14 @@ async def assign_issue(session: AsyncSession, issue_id: UUID, *, to: UUID) -> bo
     """
     from ieum.modules.issues.repository import HistoryRepository
 
-    issue = await session.get(Issue, issue_id)
+    issue = await IssueRepository(session).lock(issue_id)
     if issue is None or issue.assignee_id is not None:
         return False
     HistoryRepository(session).record(
         issue_id=issue_id,
         actor_id=None,
-        changes=[{"field": "assignee", "from": "", "to": str(to)}],
+        # 사람의 배정(`IssueService.update`)과 같은 모양이어야 이력 질의가 찾는다.
+        changes=[{"field": "assignee_id", "from": None, "to": str(to)}],
     )
     issue.assignee_id = to
     await session.flush()
@@ -825,6 +843,8 @@ class ImportedIssueDraft:
     updated_at: datetime | None = None
     start_date: Any = None
     due_date: Any = None
+    #: 소스에서 끝난 시각. 완료 상태로 들어올 때만 채운다.
+    resolved_at: datetime | None = None
     progress: int = 0
     labels: tuple[str, ...] = ()
 
@@ -846,6 +866,7 @@ async def create_imported_issue(session: AsyncSession, draft: ImportedIssueDraft
         priority=draft.priority,
         start_date=draft.start_date,
         due_date=draft.due_date,
+        resolved_at=draft.resolved_at,
         progress=draft.progress,
     )
     # 시각은 서버 기본값(`now()`)을 **덮어쓴다.** 값을 넣으면 INSERT 에 실려
@@ -869,6 +890,13 @@ async def create_imported_issue(session: AsyncSession, draft: ImportedIssueDraft
     return issue.id
 
 
+async def lock_issue_tree(session: AsyncSession, project_id: UUID) -> None:
+    """이관이 적재를 시작할 때 잡는다. 부모를 잇는 동안 화면에서 부모를 바꾸면
+    순환 검사가 서로를 못 본다. 이슈를 만들기 **전에** 불러야 한다
+    (`IssueRepository.lock_tree`)."""
+    await IssueRepository(session).lock_tree(project_id)
+
+
 async def add_imported_comment(
     session: AsyncSession,
     *,
@@ -890,31 +918,33 @@ async def add_imported_comment(
     return comment.id
 
 
-async def set_imported_parent(session: AsyncSession, *, issue_id: UUID, parent_id: UUID) -> None:
+async def has_parent(session: AsyncSession, issue_id: UUID) -> bool:
+    issue = await IssueRepository(session).get(issue_id)
+    return issue is not None and issue.parent_id is not None
+
+
+async def set_imported_parent(session: AsyncSession, *, issue_id: UUID, parent_id: UUID) -> bool:
     """부모를 잇는다. 이관이 이슈를 다 만든 **뒤에** 부른다 — 부모가 자식보다
     늦게 올 수 있고, 그때 앞에서 이으려 하면 없는 것을 가리킨다.
 
-    **순환을 거절한다.** 묶음 안의 순환은 읽는 자리(`read_archive`)가 이미
-    막지만, 앞선 실행이 이어 둔 부모와 이번 묶음이 합쳐져 도는 것은 DB 를
-    봐야 안다. 화면의 부모 바꾸기와 같은 규칙·같은 코드다(`issues.parent_cycle`).
-    거절은 적재 트랜잭션 전체를 되돌린다 — 절반만 이어진 상태를 남기지 않는다.
+    **순환이면 잇지 않고 거짓을 돌려준다.** 묶음 안의 순환은 읽는 자리
+    (`read_archive`)가 이미 막지만, 옮긴 뒤 사람이 바꿔 둔 트리와 이번 묶음이
+    합쳐져 도는 것은 DB 를 봐야 안다. 거기서 적재를 통째로 거절하면 트리를
+    한 번 고친 프로젝트는 다시는 이어서 옮길 수 없다 — 부르는 쪽이 못 이었다고
+    적는다.
     """
-    from ieum.core.exceptions import ValidationError
     from ieum.modules.issues.models import Issue as IssueModel
 
     issue = await session.get(IssueModel, issue_id)
     if issue is None:
-        return
+        return False
     if parent_id == issue_id or issue_id in await IssueRepository(session).ancestor_ids(parent_id):
-        raise ValidationError(
-            "부모-자식 관계가 순환한다.",
-            code="issues.parent_cycle",
-            details={"issue_id": str(issue_id), "parent_id": str(parent_id)},
-        )
+        return False
     issue.parent_id = parent_id
     # 다음 부모 검사가 이 줄을 봐야 한다. autoflush 가 꺼져 있어 밀지 않으면
     # 조상 질의는 방금 이은 것을 모르고, 같은 묶음 안의 순환을 놓친다.
     await session.flush()
+    return True
 
 
 async def link_imported_issues(

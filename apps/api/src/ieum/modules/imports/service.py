@@ -241,7 +241,18 @@ class ImportService:
         statuses = {m.source: m.target_id for m in report.statuses if m.ok}
         priorities = {m.source: int(m.target_id) for m in report.priorities if m.ok}
         people = {p.source_id: UUID(p.user_id) for p in report.people if p.ok}
-        unmoved: list[str] = []
+        done = {
+            str(state.id)
+            for state in await issues.get_project_states(self._s, project_id)
+            if state.category == "done"
+        }
+        # 어댑터가 일부러 싣지 않은 것(비공개 메모 등). 묶음을 만든 사람과
+        # 적재하는 사람이 다를 수 있어 여기서도 말한다.
+        unmoved: list[str] = list(archive.manifest.omitted)
+
+        # 여기서부터 이 프로젝트의 트리는 이 적재가 혼자 만진다. 같은 묶음을 두
+        # 사람이 함께 눌러도 뒤의 것은 앞의 것이 넣은 이슈를 보고 건너뛴다.
+        await issues.lock_issue_tree(self._s, project_id)
 
         # ── 이슈 ────────────────────────────────────────────────
         known = await self._imported.resolve(
@@ -250,10 +261,11 @@ class ImportService:
             target_type=TARGET_TYPES[0],
             source_ids=[issue.source_id for issue in archive.issues],
         )
-        created = 0
+        created: set[str] = set()
         for issue in archive.issues:
             if issue.source_id in known:
                 continue
+            state_id = statuses[term(issue.status)]
             issue_id = await issues.create_imported_issue(
                 self._s,
                 issues.ImportedIssueDraft(
@@ -267,7 +279,7 @@ class ImportService:
                     # `KeyError` 가 나고 그건 500 이다 — 미리 보기는 통과시켜
                     # 놓고 이슈를 절반쯤 만든 뒤에.
                     type_id=UUID(types[term(issue.type)]),
-                    state_id=UUID(statuses[term(issue.status)]),
+                    state_id=UUID(state_id),
                     summary=issue.summary or "(제목 없음)",
                     description=issue.description,
                     reporter_id=people.get(issue.author),
@@ -277,6 +289,9 @@ class ImportService:
                     updated_at=_moment(issue.updated_at or issue.created_at),
                     start_date=_day(issue.start_date),
                     due_date=_day(issue.due_date),
+                    # **완료로 들어올 때만.** Redmine 은 다시 연 이슈에도 닫은
+                    # 시각을 남겨 두어, 그대로 실으면 열린 일이 해결된 것으로 센다.
+                    resolved_at=_moment(issue.closed_at) if state_id in done else None,
                     progress=issue.done_ratio,
                     labels=tuple(issue.labels),
                 ),
@@ -291,7 +306,7 @@ class ImportService:
                 )
             )
             known[issue.source_id] = issue_id
-            created += 1
+            created.add(issue.source_id)
             # **사람을 못 이었으면 그 이슈가 작성자를 잃는다.** 개수만 세면
             # 어느 이슈인지 못 찾으므로 이름을 남긴다.
             if issue.author and issue.author not in people:
@@ -303,13 +318,13 @@ class ImportService:
         await self._s.flush()
 
         counted = await self._load_comments(archive, project_id, source, known, people)
-        parents, relations = await self._load_links(archive, project_id, source, known, unmoved)
+        parents, relations = await self._load_links(archive, known, created, unmoved)
 
         unmoved.extend(f"부모가 묶음 밖이다: {row}" for row in report.dangling_parents)
         unmoved.extend(f"관계 상대가 묶음 밖이다: {row}" for row in report.dangling_relations)
         return Loaded(
-            issues_created=created,
-            issues_skipped=len(archive.issues) - created,
+            issues_created=len(created),
+            issues_skipped=len(archive.issues) - len(created),
             comments_created=counted,
             parents_linked=parents,
             relations_linked=relations,
@@ -364,15 +379,18 @@ class ImportService:
     async def _load_links(
         self,
         archive: Archive,
-        project_id: UUID,
-        source: str,
         issue_ids: dict[str, UUID],
+        created: set[str],
         unmoved: list[str],
     ) -> tuple[int, int]:
         """부모와 관계는 **이슈를 다 만든 뒤에** 잇는다.
 
         부모가 자식보다 뒤에 올 수 있다. 앞에서 이으려 하면 아직 없는 것을
         가리키고, 그때 건너뛰면 그 관계는 영영 안 생긴다.
+
+        **앞선 실행이 옮긴 이슈의 부모는 되돌리지 않는다.** 옮긴 뒤 사람이 바꾼
+        것이 정본이다. 예외는 부모가 이번에야 들어온 경우다 — 지난번에는 이을
+        상대가 없었다.
         """
         known = frozenset(issues.link_kinds())
         parents = 0
@@ -382,9 +400,14 @@ class ImportService:
             if here is None:
                 continue
             parent = issue_ids.get(issue.parent) if issue.parent else None
-            if parent is not None:
-                await issues.set_imported_parent(self._s, issue_id=here, parent_id=parent)
-                parents += 1
+            if parent is not None and (
+                issue.source_id in created
+                or (issue.parent in created and not await issues.has_parent(self._s, here))
+            ):
+                if await issues.set_imported_parent(self._s, issue_id=here, parent_id=parent):
+                    parents += 1
+                else:
+                    unmoved.append(f"부모를 이으면 순환한다: {issue.source_id}")
             for relation in issue.relations:
                 kind = RELATION_TO_LINK.get(relation.kind)
                 if kind is None or kind not in known:

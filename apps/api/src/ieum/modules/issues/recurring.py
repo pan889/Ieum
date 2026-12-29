@@ -152,6 +152,11 @@ class RecurringIssueService:
         row = await self._require_row(actor, recurrence_id, perms.ISSUE_CREATE)
         if payload is not None:
             validate(payload.schedule)
+            if payload.assignee_id != row.assignee_id:
+                # **고치는 사람의** 배정 권한을 본다. 이슈는 스케줄을 만든 사람의
+                # 권한으로 만들어지므로, 여기서 안 보면 배정할 수 없는 사람이
+                # 관리자의 스케줄을 고쳐 배정한다.
+                await self._require(actor, row.project_id, perms.ISSUE_ASSIGN)
             row.name = _name(payload.name)
             row.summary = _summary(payload.summary)
             row.description = payload.description

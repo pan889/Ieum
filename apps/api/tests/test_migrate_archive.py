@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import zipfile
+from dataclasses import replace
 from io import BytesIO
 
 import pytest
@@ -385,3 +386,18 @@ class TestTheLimitsMatchTheColumns:
 def _replace_issues(issues: list[Issue]) -> Archive:
     base = _archive()
     return Archive(manifest=base.manifest, people=base.people, issues=issues)
+
+
+class TestWhatWasLeftOut:
+    def test_it_survives_the_round_trip(self) -> None:
+        base = _archive()
+        manifest = replace(base.manifest, omitted=("비공개 메모 1개를 뺐다",))
+        found = read_archive(write_archive(replace(base, manifest=manifest)))
+        assert found.manifest.omitted == ("비공개 메모 1개를 뺐다",)
+
+    def test_a_bundle_made_before_this_still_reads(self) -> None:
+        """이미 나간 어댑터가 만든 묶음에는 이 칸이 없다."""
+        manifest = json.loads(_tamper_manifest())
+        del manifest["omitted"]
+        found = read_archive(_tamper({MANIFEST_NAME: json.dumps(manifest)}))
+        assert found.manifest.omitted == ()

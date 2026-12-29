@@ -19,6 +19,7 @@ from ieum.core.context import Actor
 from ieum.core.exceptions import IeumError, ValidationError
 from ieum.core.logging import get_logger
 from ieum.core.permissions import PermissionService
+from ieum.modules.issues.repository import IssueRepository
 from ieum.modules.issues.service import IssueService
 
 log = get_logger(__name__)
@@ -64,6 +65,9 @@ class BulkService:
 
         service = IssueService(self._s, self._perms)
         result = BulkResult()
+
+        # 전부 먼저 잡는다. 하나씩 잡으며 가면 다른 일괄 편집과 엇갈려 멈춘다.
+        await IssueRepository(self._s).lock_many(unique)
 
         for issue_id in unique:
             # 세이브포인트. 한 건이 터져도 앞의 성공이 살아남고 세션도

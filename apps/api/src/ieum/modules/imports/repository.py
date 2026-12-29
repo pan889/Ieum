@@ -5,10 +5,18 @@ from __future__ import annotations
 from collections.abc import Iterable
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, Text, any_, literal, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ieum.modules.imports.models import ImportedObject
+
+
+def _source_id_in(values: list[str]) -> ColumnElement[bool]:
+    """목록을 **배열 하나로** 묶는다. `IN` 은 값마다 바인딩 하나를 쓰는데
+    Postgres 는 질의 하나에 32767 개까지만 받는다 — 묶음의 상한(5만 건)에
+    닿기 전에 미리 보기부터 죽는다."""
+    return ImportedObject.source_id == any_(literal(values, ARRAY(Text)))
 
 
 class ImportedObjectRepository:
@@ -31,7 +39,7 @@ class ImportedObjectRepository:
                 ImportedObject.project_id == project_id,
                 ImportedObject.source_kind == source_kind,
                 ImportedObject.target_type == target_type,
-                ImportedObject.source_id.in_(wanted),
+                _source_id_in(wanted),
             )
         )
         return set(rows.scalars())
@@ -48,7 +56,7 @@ class ImportedObjectRepository:
                 ImportedObject.project_id == project_id,
                 ImportedObject.source_kind == source_kind,
                 ImportedObject.target_type == target_type,
-                ImportedObject.source_id.in_(wanted),
+                _source_id_in(wanted),
             )
         )
         return {row.source_id: row.target_id for row in rows.all()}

@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime, timedelta
-from typing import cast
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -30,6 +31,7 @@ from ieum.modules.issues.iql.registry import FunctionContext
 from ieum.modules.issues.iql.suggest import Suggestion
 from ieum.modules.issues.models import (
     FieldDefinition,
+    IssueFieldValue,
     IssueType,
     SecurityLevel,
     Workflow,
@@ -1266,6 +1268,16 @@ class TestSuggest:
         fields = await self.ask(session, permissions, actor, "cf")
         assert 'cf["severity"]' in [i.label for i in fields]
 
+        # 다중 선택도 고를 값이 있다. 종류 이름을 잘못 적어 두어 비어 있었다.
+        session.add(
+            FieldDefinition(
+                key="area", name="영역", kind="multi_select", config={"options": ["web", "api"]}
+            )
+        )
+        await session.flush()
+        areas = await self.ask(session, permissions, actor, 'cf["area"] = ')
+        assert {i.label for i in areas} >= {"web", "api"}
+
         values = await self.ask(session, permissions, actor, 'cf["severity"] = ')
         assert {"low", "high"} == {i.label for i in values}
 
@@ -1290,3 +1302,272 @@ class TestSuggest:
         assert [i.label for i in await self.ask(session, permissions, actor, "labels IN ")] == ["("]
         inside = await self.ask(session, permissions, actor, "labels IN (")
         assert "urgent" in [i.label for i in inside]
+
+
+class TestRefusedBeforeItRuns:
+    """문법은 맞지만 뜻이 없는 질의. **400 이어야지 500 이면 안 된다.**"""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'created >= startOfDay("x")',
+            "created >= startOfDay(true)",
+            "created >= startOfDay(99999999)",
+            'cf["due_on"] = startOfDay()',
+            "summary = now()",
+            "key = abc",
+            "key = true",
+            "status IN ((a, b), c)",
+        ],
+    )
+    def test_it_is_an_iql_error(self, text: str) -> None:
+        with pytest.raises(iql_errors.IQLError):
+            compile_only(text)
+
+    def test_a_day_before_time_begins_is_refused(self) -> None:
+        """서울의 1년 1월 1일 0시는 UTC 로 0년이다. 담을 수 없는 값이다."""
+        from ieum.modules.issues.iql.compiler import compile_query
+
+        with pytest.raises(iql_errors.IQLError):
+            compile_query(
+                parse('created >= "0001-01-01"'),
+                acl=Acl(permission=perms.ISSUE_VIEW, is_global=True),
+                ctx=FunctionContext(actor_id=new_id(), timezone="Asia/Seoul"),
+            )
+
+    def test_a_nul_character_is_refused(self) -> None:
+        with pytest.raises(iql_errors.IQLError) as exc:
+            parse('summary = "a\x00b"')
+        assert exc.value.code == "iql.syntax_error"
+
+
+@pytest.mark.integration
+class TestValuesOfEveryShape:
+    """값의 모양이 달라도 답이 나온다. 전에는 드라이버까지 내려가 500 이었다."""
+
+    @pytest.mark.parametrize(
+        ("iql", "expected"),
+        [
+            ("status = 5", set()),
+            ("labels = 5", set()),
+            ("summary ~ 3", set()),
+            ("priority = 99999999999", set()),
+            ("priority <= 1.5", {"로그인 실패"}),
+            ("priority = 1.0", {"로그인 실패"}),
+            ('key = "%s-1"', {"로그인 실패"}),
+            ("key = 1", {"로그인 실패"}),
+            ("key = 99999999999", set()),
+            ('key IN ("%s-1", 2)', {"로그인 실패", "느린 검색"}),
+            ('key != "%s-1"', {"느린 검색", "담당자 없음", "완료 예정"}),
+            ('parent = "%s-1"', set()),
+        ],
+    )
+    async def test_it_answers(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        fixture_set: dict[str, object],
+        iql: str,
+        expected: set[str],
+    ) -> None:
+        actor = cast(Actor, fixture_set["actor"])
+        key = cast(Project, fixture_set["project"]).key
+        iql = iql.replace("%s", key)
+        assert await run(session, permissions, actor, iql) == expected
+
+    async def test_a_custom_user_field_takes_current_user(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        fixture_set: dict[str, object],
+    ) -> None:
+        actor = cast(Actor, fixture_set["actor"])
+        definition = FieldDefinition(key="reviewer", name="검토자", kind="user", config={})
+        session.add(definition)
+        await session.flush()
+        issues = cast(dict[str, Any], fixture_set["issues"])
+        session.add(
+            IssueFieldValue(
+                issue_id=issues["a"].issue.id, field_key=definition.key, value=str(actor.user_id)
+            )
+        )
+        await session.flush()
+        assert await run(session, permissions, actor, 'cf["reviewer"] = currentUser()') == {
+            "로그인 실패"
+        }
+
+    async def test_equals_looks_inside_a_multi_select(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        fixture_set: dict[str, object],
+    ) -> None:
+        """배열과 글자를 `=` 로 견주면 절대 안 맞는다. 라벨처럼 "골랐나" 를 묻는다."""
+        actor = cast(Actor, fixture_set["actor"])
+        definition = FieldDefinition(
+            key="area", name="영역", kind="multi_select", config={"options": ["화면", "서버"]}
+        )
+        session.add(definition)
+        await session.flush()
+        issues = cast(dict[str, Any], fixture_set["issues"])
+        session.add(
+            IssueFieldValue(
+                issue_id=issues["a"].issue.id, field_key=definition.key, value=["화면", "서버"]
+            )
+        )
+        await session.flush()
+        assert await run(session, permissions, actor, 'cf["area"] = "서버"') == {"로그인 실패"}
+        assert await run(session, permissions, actor, 'cf["area"] IN ("서버")') == {"로그인 실패"}
+        assert "로그인 실패" not in await run(session, permissions, actor, 'cf["area"] != "서버"')
+
+    async def test_like_wildcards_are_letters(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        fixture_set: dict[str, object],
+    ) -> None:
+        actor = cast(Actor, fixture_set["actor"])
+        issues = cast(dict[str, Any], fixture_set["issues"])
+        issues["a"].issue.summary = "100% 실패_a"
+        await session.flush()
+        assert await run(session, permissions, actor, 'summary ~ "%"') == {"100% 실패_a"}
+        assert await run(session, permissions, actor, 'summary ~ "_"') == {"100% 실패_a"}
+        assert await run(session, permissions, actor, 'labels ~ "%"') == set()
+
+    async def test_sorting_by_parent_keeps_issues_without_one(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        fixture_set: dict[str, object],
+    ) -> None:
+        actor = cast(Actor, fixture_set["actor"])
+        assert len(await run(session, permissions, actor, "ORDER BY parent")) == 4
+
+
+@pytest.mark.integration
+class TestNegationKeepsTheEmptyOnes:
+    """`!=` 는 "그게 아닌 것 전부" 다. 값이 없는 것이 제일 먼저 나와야 한다."""
+
+    @pytest.mark.parametrize("operator", ["assignee != {id}", "assignee NOT IN ({id})"])
+    async def test_unassigned_is_not_that_person(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        fixture_set: dict[str, object],
+        operator: str,
+    ) -> None:
+        actor = cast(Actor, fixture_set["actor"])
+        iql = operator.format(id="currentUser()")
+        assert await run(session, permissions, actor, iql) == {
+            "느린 검색",
+            "담당자 없음",
+            "완료 예정",
+        }
+
+    async def test_not_a_condition_is_everything_else(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        fixture_set: dict[str, object],
+    ) -> None:
+        """조건과 그 부정을 합치면 전부여야 한다. 마감 없는 것이 양쪽에서 빠졌다."""
+        actor = cast(Actor, fixture_set["actor"])
+        yes = await run(session, permissions, actor, "due <= endOfDay()")
+        no = await run(session, permissions, actor, "NOT due <= endOfDay()")
+        assert len(yes) + len(no) == 4
+
+
+@pytest.mark.integration
+class TestTheBinIsOutOfTheWay:
+    async def test_archived_shows_up_only_when_asked_for(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        fixture_set: dict[str, object],
+    ) -> None:
+        actor = cast(Actor, fixture_set["actor"])
+        issues = cast(dict[str, Any], fixture_set["issues"])
+        issues["a"].issue.archived_at = utcnow()
+        await session.flush()
+        live = {"느린 검색", "담당자 없음", "완료 예정"}
+        assert await run(session, permissions, actor, "") == live
+        assert await run(session, permissions, actor, "archived = true") == {"로그인 실패"}
+        assert await run(session, permissions, actor, "archived = false") == live
+        assert await run(session, permissions, actor, "archived != true") == live
+        assert await run(session, permissions, actor, "archived != false") == {"로그인 실패"}
+
+
+@pytest.mark.integration
+class TestDaysAreTheReadersDays:
+    """`startOfDay()` 는 **부르는 사람의** 하루다. 서버의 UTC 하루가 아니다."""
+
+    def _in(self, fixture_set: dict[str, object], zone: str) -> Actor:
+        return replace(cast(Actor, fixture_set["actor"]), timezone=zone)
+
+    def _freeze(self, monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
+        monkeypatch.setattr(
+            SearchService,
+            "_context",
+            lambda _self, actor: FunctionContext(
+                actor_id=actor.user_id, timezone=actor.timezone, now=now
+            ),
+        )
+
+    async def test_seoul_morning_is_today_not_yesterday(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        fixture_set: dict[str, object],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # 서울은 5일 08:00, UTC 는 아직 4일 23:00 이다.
+        self._freeze(monkeypatch, datetime(2026, 3, 4, 23, tzinfo=UTC))
+        issues = cast(dict[str, Any], fixture_set["issues"])
+        issues["a"].issue.created_at = datetime(2026, 3, 4, 14, tzinfo=UTC)  # 서울 4일 23시
+        issues["b"].issue.created_at = datetime(2026, 3, 4, 16, tzinfo=UTC)  # 서울 5일 01시
+        for name in ("c", "d"):
+            issues[name].issue.created_at = datetime(2026, 1, 1, tzinfo=UTC)
+        await session.flush()
+
+        seoul = self._in(fixture_set, "Asia/Seoul")
+        assert await run(session, permissions, seoul, "created >= startOfDay()") == {"느린 검색"}
+        assert await run(session, permissions, seoul, "created >= 2026-03-05") == {"느린 검색"}
+        utc = self._in(fixture_set, "Not/AZone")
+        assert await run(session, permissions, utc, "created >= startOfDay()") == {
+            "로그인 실패",
+            "느린 검색",
+        }
+
+    async def test_a_deadline_today_is_not_before_today(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        fixture_set: dict[str, object],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """마감일은 시간대가 없는 날이다. 뉴욕에서도 오늘 마감은 오늘이다."""
+        self._freeze(monkeypatch, datetime(2026, 3, 4, 17, tzinfo=UTC))
+        issues = cast(dict[str, Any], fixture_set["issues"])
+        issues["a"].issue.due_date = date(2026, 3, 4)
+        issues["b"].issue.due_date = date(2026, 3, 3)
+        await session.flush()
+        for zone in ("America/New_York", "Asia/Seoul", "UTC"):
+            actor = self._in(fixture_set, zone)
+            today = "2026-03-05" if zone == "Asia/Seoul" else "2026-03-04"
+            late = await run(session, permissions, actor, "due < startOfDay()")
+            assert late == await run(session, permissions, actor, f"due < {today}"), zone
+
+
+@pytest.mark.integration
+class TestSavingAFilterThatCannotRun:
+    async def test_an_unknown_field_is_refused_when_saved(
+        self,
+        session: AsyncSession,
+        permissions: PermissionService,
+        fixture_set: dict[str, object],
+    ) -> None:
+        actor = cast(Actor, fixture_set["actor"])
+        with pytest.raises(iql_errors.IQLError):
+            await SavedFilterService(session, permissions).create(
+                actor, name="깨진 필터", iql="assigne = 1"
+            )

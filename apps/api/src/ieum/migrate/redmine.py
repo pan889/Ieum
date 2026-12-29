@@ -156,22 +156,29 @@ def _body(body: dict[str, Any], key: str) -> str:
     return _text(body, key).replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _comments(detail: dict[str, Any]) -> list[Comment]:
-    """`journals` 중 **말이 적힌 것**만 코멘트다.
+def _notes(detail: dict[str, Any], *, private: bool) -> list[dict[str, Any]]:
+    """`journals` 중 **말이 적힌 것**. 비공개 메모와 아닌 것을 갈라 준다.
 
     나머지는 필드가 바뀐 기록이다(상태 변경 등). 그것까지 코멘트로 옮기면
     빈 코멘트가 이슈마다 줄줄이 달린다 — 이력은 다음 조각에서 따로 본다.
     """
-    out: list[Comment] = []
     journals = detail.get("journals", [])
     if not isinstance(journals, list):
-        return out
-    for entry in journals:
-        if not isinstance(entry, dict):
-            continue
-        notes = _text(entry, "notes").strip()
-        if not notes:
-            continue
+        return []
+    return [
+        entry
+        for entry in journals
+        if isinstance(entry, dict)
+        and _text(entry, "notes").strip()
+        and (entry.get("private_notes") is True) is private
+    ]
+
+
+def _comments(detail: dict[str, Any]) -> list[Comment]:
+    """**비공개 메모는 싣지 않는다.** 묶음의 코멘트는 받는 쪽에서 누구나 보는
+    글이 된다. 몇 개를 뺐는지는 `export_project` 가 적는다."""
+    out: list[Comment] = []
+    for entry in _notes(detail, private=False):
         out.append(
             Comment(
                 source_id=str(entry.get("id", "")),
@@ -301,13 +308,21 @@ def export_project(
     print(f"이슈 {len(listed)}개. 코멘트를 받으려고 하나씩 더 읽는다…", file=log)
 
     issues: list[Issue] = []
+    private_issues: list[str] = []
+    private_notes: dict[str, int] = {}
     for number, row in enumerate(listed, start=1):
         issue_id = row.get("id")
         detail_body = client.get(f"/issues/{issue_id}.json", include="journals,relations")
         detail = detail_body.get("issue", {})
         if not isinstance(detail, dict):
             raise RedmineError(f"이슈 {issue_id} 를 못 읽었다")
-        issues.append(_issue(detail))
+        if detail.get("is_private") is True:
+            # 비공개 이슈도 같다. 받는 쪽에서는 프로젝트를 보는 모두에게 보인다.
+            private_issues.append(str(issue_id))
+        else:
+            issues.append(_issue(detail))
+            if hidden := len(_notes(detail, private=True)):
+                private_notes[str(issue_id)] = hidden
         if number % 50 == 0 or number == len(listed):
             print(f"  {number}/{len(listed)}", file=log)
 
@@ -320,10 +335,22 @@ def export_project(
             project=project,
             taken_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             adapter=ADAPTER,
+            omitted=_omitted(private_issues, private_notes),
         ),
         people=people,
         issues=issues,
     )
+
+
+def _omitted(private_issues: list[str], private_notes: dict[str, int]) -> tuple[str, ...]:
+    """일부러 뺀 것을 말로. **개수와 어디인지**를 함께 적어야 찾아가 본다."""
+    out: list[str] = []
+    if private_issues:
+        out.append(f"비공개 이슈 {len(private_issues)}건을 뺐다: {', '.join(private_issues)}")
+    if private_notes:
+        total = sum(private_notes.values())
+        out.append(f"비공개 메모 {total}개를 뺐다: 이슈 {', '.join(private_notes)}")
+    return tuple(out)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -362,6 +389,8 @@ def main(argv: list[str] | None = None) -> int:
         f"{args.out} — 사람 {len(archive.people)}, 이슈 {len(archive.issues)}, 코멘트 {comments}",
         file=sys.stderr,
     )
+    for line in archive.manifest.omitted:
+        print(line, file=sys.stderr)
     if not archive.people:
         print("사람 표가 비었다. 받는 쪽에서 작성자·담당자가 안 붙는다.", file=sys.stderr)
     return 0
