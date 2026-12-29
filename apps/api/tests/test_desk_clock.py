@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ieum.core.events import EventEnvelope
 from ieum.core.ids import new_id
+from ieum.core.outbox import OutboxEvent
 from ieum.core.permissions import PermissionService, set_permission_service
 from ieum.core.time import utcnow
 from ieum.modules.desk import clock as desk_clock
@@ -425,6 +426,20 @@ class TestTheSweepsLockWhatTheyTake:
     async def test_the_escalation_sweep_asks_for_a_row_lock(
         self, session: AsyncSession, permissions: PermissionService
     ) -> None:
+        # 잠그는 것은 **돌릴 규칙이 있는** 클럭이다. 하나를 만들어 둔다.
+        who = await _person(session)
+        project, issue, _ = await _ticket(session)
+        policy = await _policy(
+            session,
+            project,
+            escalations=[{"at_percent": 100, "action": "notify", "user_id": str(who.id)}],
+        )
+        await desk_clock.start_clocks(session, issue.id)
+        row = await _clock(session, issue, policy)
+        assert row is not None
+        row.target_at = datetime.now(UTC) - timedelta(hours=1)
+        await session.flush()
+
         captured: list[object] = []
         real = session.execute
 
@@ -434,12 +449,11 @@ class TestTheSweepsLockWhatTheyTake:
 
         session.execute = spy  # type: ignore[method-assign]
         try:
-            await desk_clock.sweep_escalations(session)
+            assert len(await desk_clock.sweep_escalations(session)) == 1
         finally:
             session.execute = real  # type: ignore[method-assign]
 
-        sql = self._sql(captured[0])
-        assert "FOR UPDATE" in sql
+        (sql,) = [text for text in map(self._sql, captured) if "FOR UPDATE" in text]
         assert "SKIP LOCKED" in sql
         # **정책은 안 잠근다.** 여러 클럭이 함께 보는 행이라 같이 잠그면
         # 스윕끼리 서로를 막는다.
@@ -509,6 +523,30 @@ class TestSweepingForBreaches:
         assert await desk_clock.sweep_breaches(session) == []
 
 
+class TestTheTrash:
+    """휴지통에 간 티켓이 늦었다고 부를 사람은 없다."""
+
+    async def test_it_is_neither_a_breach_nor_escalated(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        who = await _person(session)
+        project, issue, _ = await _ticket(session)
+        policy = await _policy(
+            session,
+            project,
+            escalations=[{"at_percent": 100, "action": "notify", "user_id": str(who.id)}],
+        )
+        await desk_clock.start_clocks(session, issue.id)
+        row = await _clock(session, issue, policy)
+        assert row is not None
+        row.target_at = datetime.now(UTC) - timedelta(hours=1)
+        issue.archived_at = utcnow()
+        await session.flush()
+
+        assert await desk_clock.sweep_breaches(session) == []
+        assert await desk_clock.sweep_escalations(session) == []
+
+
 class TestPausing:
     async def test_it_pauses_in_a_named_state_and_resumes_out_of_it(
         self, session: AsyncSession, permissions: PermissionService
@@ -555,6 +593,149 @@ class TestPausing:
         moved = (row.target_at - target_before).total_seconds()
         assert abs(moved - row.paused_seconds) < 2, (moved, row.paused_seconds)
 
+    @pytest.mark.parametrize(
+        "resumed_at",
+        [
+            # 서울 21:30 — 목표(23:30)가 밀리면서 자정을 넘는다.
+            datetime(2026, 9, 7, 12, 30, tzinfo=UTC),
+            # 서울 00:30 — 기다린 두 시간이 자정을 걸친다.
+            datetime(2026, 9, 7, 15, 30, tzinfo=UTC),
+            # 서울 12:00 — 자정과 상관없다.
+            datetime(2026, 9, 7, 3, 0, tzinfo=UTC),
+        ],
+    )
+    async def test_the_wait_is_the_same_at_any_hour(
+        self, session: AsyncSession, permissions: PermissionService, resumed_at: datetime
+    ) -> None:
+        """시각을 못 박아 본다. 실제 시계로만 보면 어느 시각에만 틀리는 것을
+        그 시각에 돌린 사람만 만난다."""
+        project, issue, _ = await _ticket(session, created_at=resumed_at - timedelta(hours=2))
+        policy = await _policy(session, project, pause_state_ids=[issue.state_id])
+        await desk_clock.start_clocks(session, issue.id)
+        await desk_clock.on_transition(
+            session, issue.id, to_state_category="todo", at=resumed_at - timedelta(hours=2)
+        )
+        row = await _clock(session, issue, policy)
+        assert row is not None
+        before = row.target_at
+        issue.state_id = (await _other_state(session, issue)).id
+        await session.flush()
+
+        await desk_clock.on_transition(
+            session, issue.id, to_state_category="in_progress", at=resumed_at
+        )
+        assert row.paused_seconds == 2 * HOUR
+        assert row.target_at - before == timedelta(hours=2)
+
+
+class TestALateWorker:
+    """**워커가 밀린 시간은 상담원의 잘못이 아니다.** 시계는 일이 일어난
+    시각으로 움직인다 — 처리한 시각으로 재면 워커가 다섯 시간 멈춘 날의 티켓이
+    전부 위반이 되고, 리포트가 그것을 그대로 센다."""
+
+    MADE = datetime(2026, 9, 7, 1, 0, tzinfo=UTC)
+
+    async def _event(
+        self, session: AsyncSession, issue: Issue, event_type: str, payload: dict[str, Any]
+    ) -> EventEnvelope:
+        return EventEnvelope(
+            id=new_id(),
+            event_type=event_type,
+            aggregate_type="issue",
+            aggregate_id=issue.id,
+            payload=payload,
+        )
+
+    async def test_a_reply_counts_from_when_it_was_written(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        project, issue, _ = await _ticket(session, created_at=self.MADE)
+        policy = await _policy(session, project, seconds=4 * HOUR)
+        await desk_clock.start_clocks(session, issue.id)
+        agent = await _person(session)
+        replied = self.MADE + timedelta(minutes=10)
+
+        envelope = await self._event(
+            session, issue, "issue.commented", {"actor_id": str(agent.id), "is_internal": False}
+        )
+        ctx = desk_clock.ClockContext(session, occurred_at=replied)
+        assert await desk_clock.handle_desk_event(ctx, envelope) == 1
+        row = await _clock(session, issue, policy)
+        assert row is not None and row.completed_at is not None
+        assert row.completed_at == replied
+        assert row.completed_at < row.target_at
+
+    async def _pause_and_resume(
+        self, session: AsyncSession, *, resume_is_waiting: bool
+    ) -> tuple[SlaClock, datetime]:
+        """멈췄다 한 시간 뒤 다시 돈 티켓. 워커는 둘 다 지난 뒤에 첫 이벤트를 본다."""
+        project, issue, _ = await _ticket(session, created_at=self.MADE)
+        waiting = issue.state_id
+        policy = await _policy(session, project, pause_state_ids=[waiting])
+        await desk_clock.start_clocks(session, issue.id)
+        moved_on = await _other_state(session, issue)
+        issue.state_id = moved_on.id
+        paused, resumed = self.MADE + timedelta(hours=1), self.MADE + timedelta(hours=2)
+        later = OutboxEvent(
+            aggregate_type="issue",
+            aggregate_id=issue.id,
+            event_type="issue.transitioned",
+            payload={},
+            created_at=resumed,
+            published_at=None if resume_is_waiting else utcnow(),
+        )
+        session.add(later)
+        await session.flush()
+        for state_id, category, at in (
+            (waiting, "todo", paused),
+            (moved_on.id, "in_progress", resumed),
+        ):
+            envelope = await self._event(
+                session,
+                issue,
+                "issue.transitioned",
+                {"to_state_id": str(state_id), "to_state_category": category},
+            )
+            await desk_clock.handle_desk_event(
+                desk_clock.ClockContext(session, occurred_at=at), envelope
+            )
+            if not resume_is_waiting:
+                break
+        row = await _clock(session, issue, policy)
+        assert row is not None
+        return row, self.MADE
+
+    async def test_a_wait_that_is_already_over_still_counts(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        """워커가 멈춘 사이 티켓이 멈췄다 다시 돌았다. 지금 상태만 보면 그
+        멈춤은 없던 일이 되고, 고객을 기다린 시간이 SLA 에서 깎인다."""
+        row, made = await self._pause_and_resume(session, resume_is_waiting=True)
+        assert row.paused_at is None
+        assert row.paused_seconds == HOUR
+        assert row.target_at == made + timedelta(hours=5)
+
+    async def test_a_retried_pause_does_not_stop_the_clock_for_good(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        """멈춤 이벤트가 실패해 **다시 도는 이동보다 늦게** 왔다. 그대로 멈추면
+        다시 돌릴 이벤트가 없다."""
+        row, _ = await self._pause_and_resume(session, resume_is_waiting=False)
+        assert row.paused_at is None
+
+
+async def _other_state(session: AsyncSession, issue: Issue) -> WorkflowState:
+    row = WorkflowState(
+        workflow_id=await _workflow_id(session, issue),
+        name="In Progress",
+        category="in_progress",
+        position=1,
+        is_initial=False,
+    )
+    session.add(row)
+    await session.flush()
+    return row
+
 
 async def _person(session: AsyncSession) -> User:
     row = User(email=f"a-{new_id()}@example.com", display_name="상담원", status="active")
@@ -563,7 +744,7 @@ async def _person(session: AsyncSession) -> User:
     return row
 
 
-async def _workflow_id(session: AsyncSession, issue: Issue) -> object:
+async def _workflow_id(session: AsyncSession, issue: Issue) -> UUID:
     issue_type = await session.get(IssueType, issue.type_id)
     assert issue_type is not None
     return issue_type.workflow_id
@@ -681,22 +862,23 @@ class TestEscalation:
         self, session: AsyncSession, permissions: PermissionService
     ) -> None:
         issue, _, _ = await self._overdue(
-            session, [{"at_percent": 100, "action": "raise_priority", "priority": 5}]
+            session, [{"at_percent": 100, "action": "raise_priority", "priority": 1}]
         )
         assert len(await desk_clock.sweep_escalations(session)) == 1
         await session.refresh(issue)
-        assert issue.priority == 5
+        # **1 이 가장 높다.** 5 로 "올리는" 규칙은 급한 티켓을 맨 뒤로 보낸다.
+        assert issue.priority == 1
 
     async def test_it_never_lowers_a_priority_someone_raised(
         self, session: AsyncSession, permissions: PermissionService
     ) -> None:
         """규칙은 "적어도 이만큼" 을 뜻한다. 사람이 더 높게 올려 둔 티켓을
         규칙이 끌어내리면 그 판단이 조용히 뒤집힌다."""
-        project, issue, _ = await _ticket(session, priority=5)
+        project, issue, _ = await _ticket(session, priority=1)
         policy = await _policy(
             session,
             project,
-            escalations=[{"at_percent": 100, "action": "raise_priority", "priority": 4}],
+            escalations=[{"at_percent": 100, "action": "raise_priority", "priority": 2}],
         )
         await desk_clock.start_clocks(session, issue.id)
         row = await _clock(session, issue, policy)
@@ -706,7 +888,7 @@ class TestEscalation:
 
         await desk_clock.sweep_escalations(session)
         await session.refresh(issue)
-        assert issue.priority == 5
+        assert issue.priority == 1
 
     async def test_raising_the_priority_leaves_a_trace(
         self, session: AsyncSession, permissions: PermissionService
@@ -719,7 +901,7 @@ class TestEscalation:
         policy = await _policy(
             session,
             project,
-            escalations=[{"at_percent": 100, "action": "raise_priority", "priority": 5}],
+            escalations=[{"at_percent": 100, "action": "raise_priority", "priority": 1}],
         )
         await desk_clock.start_clocks(session, issue.id)
         row = await _clock(session, issue, policy)
@@ -734,7 +916,7 @@ class TestEscalation:
             .all()
         )
         changes = [c for entry in entries for c in entry.changes if c.get("field") == "priority"]
-        assert changes == [{"field": "priority", "from": "2", "to": "5"}]
+        assert changes == [{"field": "priority", "from": "2", "to": "1"}]
         assert all(entry.actor_id is None for entry in entries)
 
     async def test_two_passed_rules_both_run_in_one_sweep(
@@ -789,6 +971,27 @@ class TestEscalation:
             legacy.goal_seconds = 0
         await session.flush()
         issue, _, _ = await self._overdue(session, rules, consumed_ratio=1.5)
+
+        done = await desk_clock.sweep_escalations(session, limit=2)
+        assert [item.clock.issue_id for item in done] == [issue.id]
+
+    async def test_rules_not_due_yet_do_not_crowd_out_a_new_one(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        """남은 규칙이 있어도 **아직 때가 아니면** 할 일이 아니다. 500% 를
+        기다리는 오래된 위반이 상한만큼 쌓이면 새 티켓의 규칙이 안 돌았다."""
+        who = await _person(session)
+        for _ in range(3):
+            await self._overdue(
+                session,
+                [{"at_percent": 500, "action": "notify", "user_id": str(who.id)}],
+                consumed_ratio=2.0,
+            )
+        issue, _, _ = await self._overdue(
+            session,
+            [{"at_percent": 50, "action": "notify", "user_id": str(who.id)}],
+            consumed_ratio=0.8,
+        )
 
         done = await desk_clock.sweep_escalations(session, limit=2)
         assert [item.clock.issue_id for item in done] == [issue.id]

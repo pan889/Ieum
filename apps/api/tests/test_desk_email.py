@@ -102,6 +102,33 @@ class TestReadingAMessage:
         parsed = parse_message(mail(content_type='text/plain; charset="x-unknown"'))
         assert "프린터" in parsed.body
 
+    def test_what_postgres_refuses_is_taken_out(self) -> None:
+        """NUL 은 인코딩된 제목·이름·본문에 실려 올 수 있다. 남기면 저장이
+        거절되고, 그 메일은 몇 번을 다시 받아도 티켓이 되지 못한다."""
+        raw = (
+            b"From: =?utf-8?B?SG9uZwBB?= <a@b.example>\r\n"
+            b"Subject: =?utf-8?B?SGkAIHlvdQ==?=\r\n"
+            b"Message-ID: <1@b.example>\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n"
+            b"Content-Transfer-Encoding: base64\r\n\r\nYQBi\r\n"
+        )
+        parsed = parse_message(raw)
+        assert (parsed.from_name, parsed.subject, parsed.body) == ("HongA", "Hi you", "ab")
+
+    def test_a_message_id_longer_than_the_column_is_folded(self) -> None:
+        """같은 id 는 같은 값으로, 앞부분만 같은 id 는 다른 값으로."""
+
+        def parsed_id(raw_id: str) -> str:
+            return parse_message(mail(message_id=raw_id)).message_id
+
+        one, two = f"<{'a' * 1000}1@x>", f"<{'a' * 1000}2@x>"
+        assert len(parsed_id(one)) <= 998
+        assert parsed_id(one) == parsed_id(one) != parsed_id(two)
+
+    def test_an_address_longer_than_the_column_is_unreadable(self) -> None:
+        with pytest.raises(EmailError):
+            parse_message(mail().replace(b"hong@", b"h" * 330 + b"@"))
+
 
 class TestPickingTheBody:
     def _multipart(self, *, plain: str | None, html: str | None) -> bytes:

@@ -531,6 +531,7 @@ class TestNotifying:
             request_type=fixture.request_type,
             reporter_id=None,
         )
+        await session.flush()
         row = (
             await session.execute(
                 select(OutboxEvent).where(
@@ -976,6 +977,32 @@ class TestReading:
         # 냈으면 내 목록에서 빠진다. 남은 것은 상대의 몫이다.
         assert await service.mine(_actor_of(me)) == []
         assert [view.id for view in await service.mine(_actor_of(other))] == [made.id]
+
+    async def test_what_i_already_decided_does_not_hide_the_new_one(
+        self, session: AsyncSession, permissions: PermissionService
+    ) -> None:
+        """남을 기다리는 `all` 승인은 내가 낸 뒤에도 `pending` 이다. 오래된
+        것부터 상한만큼 집으므로, 그것이 쌓이면 새 승인이 안 보였다."""
+        me, other = await _user(session), await _user(session)
+        service = ApprovalService(session, permissions)
+        made: list[UUID] = []
+        for _ in range(4):
+            fixture = await _setup(
+                session,
+                approval={"mode": "all", "user_ids": [str(me.id), str(other.id)], "group_ids": []},
+            )
+            row = await request_for(
+                session,
+                issue_id=fixture.issue.id,
+                request_type=fixture.request_type,
+                reporter_id=None,
+            )
+            assert row is not None
+            made.append(row.id)
+        for approval_id in made[:3]:
+            await service.decide(_actor_of(me), approval_id, decision="approve")
+
+        assert [view.id for view in await service.mine(_actor_of(me), limit=2)] == [made[3]]
 
     async def test_someone_else_does_not_see_it(
         self, session: AsyncSession, permissions: PermissionService

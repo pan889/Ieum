@@ -12,8 +12,9 @@
 붙잡는 것:
 
 - 응답에서 원문 바이트를 꺼낸다.
-- **가져온 것만 읽음으로 표시한다.** 먼저 표시하면 내려받다 끊긴 메일이
-  사라진다.
+- **가져오기는 읽음 표시를 안 남긴다.** 표시는 티켓으로 만든 뒤에 따로 한다.
+  먼저 표시하면 그 뒤에 무엇이 잘못되든 그 메일은 사라진다.
+- **도중에 끊겨도 받은 것은 돌려준다.** 그리고 끊긴 통 다음부터 잇는다.
 - 한 주기에 가져올 통 수를 지킨다. 밀린 메일함이 워커를 내내 붙잡지 않는다.
 - 로그인 실패는 `ImapError` 이고 **비밀번호가 메시지에 없다.**
 """
@@ -26,7 +27,7 @@ from collections.abc import AsyncIterator
 import pytest
 import pytest_asyncio
 
-from ieum.modules.desk.imap import ImapError, ImapSettings, fetch_unseen
+from ieum.modules.desk.imap import ImapError, ImapSettings, fetch_unseen, mark_seen
 
 USER = "help"
 PASSWORD = "mailbox-secret-1234"
@@ -46,14 +47,19 @@ class FakeImap:
     """IMAP 을 **우리가 쓰는 만큼만** 말하는 서버.
 
     전체를 구현하지 않는다. 우리 코드가 부르는 명령(CAPABILITY·LOGIN·SELECT·
-    SEARCH·FETCH·STORE·CLOSE·LOGOUT)만 답한다 — 더 만들면 서버를 시험하는
+    UID SEARCH·UID FETCH·UID STORE·CLOSE·LOGOUT)만 답한다 — 더 만들면 서버를 시험하는
     셈이 된다.
     """
 
-    def __init__(self, *, count: int = 3, accept_login: bool = True) -> None:
+    def __init__(
+        self, *, count: int = 3, accept_login: bool = True, drop_on: tuple[int, ...] = ()
+    ) -> None:
         self.count = count
         self.accept_login = accept_login
-        #: 읽음으로 표시된 순번. 표시 순서가 중요하다.
+        #: 이 통을 달라고 하면 말없이 끊는다.
+        self.drop_on = drop_on
+        self.validity = 7
+        #: 읽음으로 표시된 것.
         self.seen: list[int] = []
         #: 원문을 내준 순번.
         self.fetched: list[int] = []
@@ -107,22 +113,10 @@ class FakeImap:
                 writer.write(f"{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n".encode())
         elif name == "SELECT":
             writer.write(f"* {self.count} EXISTS\r\n".encode())
+            writer.write(f"* OK [UIDVALIDITY {self.validity}] valid\r\n".encode())
             writer.write(f"{tag} OK [READ-WRITE] selected\r\n".encode())
-        elif name == "SEARCH":
-            ids = " ".join(str(index) for index in range(1, self.count + 1))
-            writer.write(f"* SEARCH {ids}\r\n".encode())
-            writer.write(f"{tag} OK done\r\n".encode())
-        elif name == "FETCH":
-            index = int(args.split()[0])
-            self.fetched.append(index)
-            raw = _message(index)
-            writer.write(f"* {index} FETCH (RFC822 {{{len(raw)}}}\r\n".encode())
-            writer.write(raw)
-            writer.write(b")\r\n")
-            writer.write(f"{tag} OK done\r\n".encode())
-        elif name == "STORE":
-            self.seen.append(int(args.split()[0]))
-            writer.write(f"{tag} OK stored\r\n".encode())
+        elif name == "UID":
+            self._handle_uid(tag, args, writer)
         elif name in {"CLOSE", "LOGOUT"}:
             if name == "LOGOUT":
                 writer.write(b"* BYE\r\n")
@@ -130,6 +124,29 @@ class FakeImap:
         else:
             writer.write(f"{tag} BAD unsupported: {name}\r\n".encode())
         await writer.drain()
+
+    def _handle_uid(self, tag: str, line: str, writer: asyncio.StreamWriter) -> None:
+        command, _, args = line.partition(" ")
+        if command.upper() == "SEARCH":
+            ids = " ".join(str(i) for i in range(1, self.count + 1) if i not in self.seen)
+            writer.write(f"* SEARCH {ids}\r\n".encode())
+        elif command.upper() == "FETCH":
+            index = int(args.split()[0])
+            if index in self.drop_on:
+                writer.close()
+                raise ConnectionError("끊었다")
+            self.fetched.append(index)
+            if ".PEEK" not in args:
+                # **진짜 서버가 이렇게 한다** (RFC 3501 6.4.5). `RFC822` 와
+                # `BODY[]` 는 읽는 것만으로 읽음이 된다.
+                self.seen.append(index)
+            raw = _message(index)
+            writer.write(f"* {index} FETCH (UID {index} BODY[] {{{len(raw)}}}\r\n".encode())
+            writer.write(raw)
+            writer.write(b")\r\n")
+        elif command.upper() == "STORE":
+            self.seen.extend(int(uid) for uid in args.split()[0].split(","))
+        writer.write(f"{tag} OK done\r\n".encode())
 
 
 @pytest_asyncio.fixture
@@ -148,30 +165,68 @@ class TestFetching:
     async def test_it_brings_back_the_raw_bytes(self, server: FakeImap) -> None:
         """**응답의 모양이 정작 틀리는 자리다.** `{길이}` 리터럴 뒤에 오는
         바이트를 꺼내지 못하면 본문이 없는 티켓만 쌓인다."""
-        found = await fetch_unseen(_settings(server.port))
+        found = (await fetch_unseen(_settings(server.port))).items
         assert len(found) == 3
-        assert b"Message-ID: <m1@school.example>" in found[0]
-        assert "본문 1" in found[0].decode()
+        assert b"Message-ID: <m1@school.example>" in found[0].raw
+        assert "본문 1" in found[0].raw.decode()
 
-    async def test_it_marks_only_what_it_took(self, server: FakeImap) -> None:
-        """먼저 표시하고 내려받다 끊기면 그 메일은 읽음으로 남아 사라진다."""
+    async def test_taking_it_does_not_mark_it(self, server: FakeImap) -> None:
+        """여기서 표시되면, 티켓으로 만들기 전에 워커가 죽은 메일은 사라진다."""
         await fetch_unseen(_settings(server.port))
         assert server.fetched == [1, 2, 3]
-        assert server.seen == [1, 2, 3]
+        assert server.seen == []
+
+    async def test_it_marks_what_it_is_told_to(self, server: FakeImap) -> None:
+        settings = _settings(server.port)
+        batch = await fetch_unseen(settings)
+        await mark_seen(settings, batch, [batch.items[0].uid, batch.items[2].uid])
+        assert server.seen == [1, 3]
+        # 표시 안 한 것은 다음 주기가 다시 집는다.
+        assert [item.uid for item in (await fetch_unseen(settings)).items] == ["2"]
+
+    async def test_a_rebuilt_mailbox_is_not_marked(self, server: FakeImap) -> None:
+        """세대가 바뀌면 같은 UID 가 **아직 안 읽은 다른 메일**이다."""
+        settings = _settings(server.port)
+        batch = await fetch_unseen(settings)
+        server.validity += 1
+        await mark_seen(settings, batch, ["1"])
+        assert server.seen == []
+
+    async def test_a_drop_keeps_what_was_taken_and_goes_on(self) -> None:
+        """**2번에서 늘 끊긴다.** 받은 1번을 버리지 않고, 3번도 막지 않는다."""
+        fake = FakeImap(drop_on=(2,))
+        await fake.start()
+        try:
+            batch = await fetch_unseen(_settings(fake.port))
+            assert [item.uid for item in batch.items] == ["1", "3"]
+            # 조용히 넘어가지 않는다 — 채널의 `last_error` 가 된다.
+            assert batch.error is not None
+            assert fake.seen == []
+        finally:
+            await fake.stop()
+
+    async def test_a_server_that_keeps_dropping_is_given_up_on(self) -> None:
+        fake = FakeImap(count=20, drop_on=tuple(range(2, 21)))
+        await fake.start()
+        try:
+            batch = await fetch_unseen(_settings(fake.port))
+            assert [item.uid for item in batch.items] == ["1"]
+            assert batch.error is not None
+        finally:
+            await fake.stop()
 
     async def test_it_respects_the_limit(self, server: FakeImap) -> None:
         """밀린 메일함이 워커를 한 주기 내내 붙잡지 않게 한다."""
-        found = await fetch_unseen(_settings(server.port), limit=2)
+        found = (await fetch_unseen(_settings(server.port), limit=2)).items
         assert len(found) == 2
         assert server.fetched == [1, 2]
-        # 안 가져온 것은 표시하지 않는다 — 다음 주기가 그것을 집는다.
-        assert server.seen == [1, 2]
 
     async def test_an_empty_mailbox_is_not_an_error(self) -> None:
         fake = FakeImap(count=0)
         await fake.start()
         try:
-            assert await fetch_unseen(_settings(fake.port)) == []
+            batch = await fetch_unseen(_settings(fake.port))
+            assert batch.items == [] and batch.error is None
         finally:
             await fake.stop()
 

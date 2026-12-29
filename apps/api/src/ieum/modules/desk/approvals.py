@@ -37,7 +37,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -275,6 +275,7 @@ async def request_for(
     issue_id: UUID,
     request_type: RequestType,
     reporter_id: UUID | None,
+    reporter_email: str | None = None,
 ) -> Approval | None:
     """이 요청 유형이 승인을 요구하면 승인을 하나 만든다.
 
@@ -289,6 +290,11 @@ async def request_for(
     승인자가 하나도 안 남으면 **그래도 만든다.** 안 만들면 승인이 필요한
     요청이 승인 없이 처리되고 아무 화면에도 그 사실이 안 나온다 — 만들면
     "승인자가 없다" 로 보이고 상담원이 취소할 수 있다(`approvals.py` 머리).
+
+    `reporter_email` 은 계정 없이 들어온 요청(메일·게스트)의 주소다. 그 주소의
+    승인자도 뺀다 — 안 빼면 승인자가 자기 주소로 메일을 보내 만든 요청을 스스로
+    승인한다. 검증된 주소는 아니지만 여기서 하는 일은 **빼는 것**뿐이라, 남의
+    주소를 적어도 승인이 쉬워지지 않는다.
     """
     rule = parse_rule(request_type.approval)
     if rule is None:
@@ -299,7 +305,13 @@ async def request_for(
     # 없어서 승인 화면에 닿지 못한다(설정 화면도 막지만, 그 뒤에 계정이
     # 고객으로 바뀌거나 그룹에 고객이 들어올 수 있다).
     people = await identity.get_users(session, {*rule.user_ids, *members})
-    eligible = {uid for uid, ref in people.items() if ref.is_active and not ref.is_customer}
+    eligible = {
+        uid
+        for uid, ref in people.items()
+        if ref.is_active
+        and not ref.is_customer
+        and (reporter_email is None or ref.email.lower() != reporter_email.lower())
+    }
     approver_ids = snapshot(
         rule=rule,
         group_members=members,
@@ -380,6 +392,11 @@ class ApprovalService:
         그래도 승인은 해야 한다. 그래서 여기서 내주는 것은 승인에 필요한
         만큼으로 좁힌다: 키·제목·명단·표.
         """
+        # 이미 낸 것은 **상한을 걸기 전에** 뺀다. 뒤에서 빼면 `all` 모드에서
+        # 남을 기다리는 오래된 승인이 자리를 다 차지해 새 승인이 안 보인다.
+        voted = exists().where(
+            ApprovalVote.approval_id == Approval.id, ApprovalVote.user_id == actor.user_id
+        )
         rows = list(
             (
                 await self._s.execute(
@@ -387,6 +404,7 @@ class ApprovalService:
                     .where(
                         Approval.status == "pending",
                         Approval.approver_ids.contains([str(actor.user_id)]),
+                        ~voted,
                     )
                     .order_by(Approval.requested_at.asc())
                     .limit(max(1, limit))
